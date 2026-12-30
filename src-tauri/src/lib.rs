@@ -302,8 +302,9 @@ fn run_scan_cycle(
         let available = online[root_index];
         let _ = set_root_online(&conn, root.id, available);
         if !available {
+            // Offline roots are skipped without being counted as errors; the
+            // status message explains why the folder was not scanned.
             update_status(scan, |s| {
-                s.errors += 1;
                 s.message = format!("Folder offline: {}", root.path);
             });
             continue;
@@ -571,7 +572,17 @@ fn run_watcher_thread(
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = trigger_scan(db_path.to_path_buf(), thumbs.clone(), scan.clone());
+            // If every enabled root has gone offline, skip the rescan (no
+            // watcher-originated error/event storm); re-sync will watch it
+            // again when the drive/folder comes back.
+            let any_online = open_reader(db_path)
+                .ok()
+                .and_then(|conn| list_roots(&conn).ok())
+                .map(|roots| roots.iter().any(|root| Path::new(&root.path).is_dir()))
+                .unwrap_or(false);
+            if any_online {
+                let _ = trigger_scan(db_path.to_path_buf(), thumbs.clone(), scan.clone());
+            }
         }
     }
     Ok(())
