@@ -63,6 +63,7 @@ The initial ledger records the existing real-data baselines:
 - **Phase 1 baseline** (`3fb9ba4`, app `0.2.0`, parser `1`): `fast_ssd` and `cold_hdd` `all` runs before M1-02.
 - **After M1-02** (`3fb9ba4`): `fast_ssd` and `cold_hdd` `all` runs after container metadata readers.
 - **Phase 1 seed/warm/queue/TTI**: fresh and warm `seed-app` scans (fast/cold), `queue-build` fresh/cached (fast) and fresh (cold), and release-app TTI probes (fast/cold).
+- **M1-07/M1-09 scan pipeline** (`b708f5b`, app `0.2.8`, parser `3`): `scan-sweep` worker sweep on fast SSD (1/2/4/6/8 workers) and cold HDD (2/4 sweep, final 2-worker chunked pass), unchanged-start scan rows for both libraries, and a new fast `all` run at the default 2 scan workers. The cold HDD rows are intentionally marked mixed/seek-thrash in `notes`; see `docs/phase-1-report.md` for the full comparison.
 
 ## Adding a new run
 
