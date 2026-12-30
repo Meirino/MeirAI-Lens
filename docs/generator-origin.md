@@ -1,0 +1,82 @@
+# Generator-origin classifier (M1-03)
+
+Implemented in `crates/engine/src/generator.rs` as a pure function:
+
+```rust
+pub fn classify_generator(
+    metadata: &ExtractedMetadata,
+    blocks: &[RawBlock],
+) -> GeneratorClassification
+```
+
+It runs on metadata already parsed during the existing header pass (no pixels, no extra file I/O) and returns:
+
+| Field | Values |
+| --- | --- |
+| `generator` | `openai`, `google_gemini`, `xai`, `comfyui`, `automatic1111`, `invokeai`, `novelai`, `fooocus`, `unknown_ai_claim`, `unknown` |
+| `confidence` | `strong`, `heuristic`, `none` |
+| `evidence` | Short reason for an inspector tooltip (always ≤ ~140 chars) |
+
+## Precedence rules
+
+Inputs are checked top to bottom; the first match wins. A lower rule can never override a higher one.
+
+| Order | Input | Confidence | Examples / notes |
+| ---: | --- | --- | --- |
+| 1 | Normalized adapter `source` for a local tool | `strong` | `source=comfyui` from a ComfyUI API graph, `source=automatic1111` from `parameters`, `invokeai`, `novelai`, `fooocus`. Beats any XMP/C2PA claim on the same file. |
+| 2 | Structured generator/tool fields: `xmp_creator_tool`, `xmp_software`, `exif_software`, or exact `software` / `creator_tool` / `generator` raw blocks | `strong` | `xmp_creator_tool=OpenAI`, `xmp_software=Google Imagen 3`, `xmp_software=Grok`, `exif_software=ComfyUI`. Field order is fixed as listed. |
+| 2b | `xmp_credit` | `heuristic` | Credit often names a studio/photographer, so it is weaker; it never overrides rules 1-2. |
+| 3 | Allowlisted scalar fields in generic JSON extras: `generator`, `software`, `creator_tool`, `creator`, `application`, `app`, `tool` | `heuristic` | Field naming is not standardized across JSON savers, so this is heuristic: `json.generator=OpenAI`. |
+| 4 | C2PA manifest preview (`c2pa` block) | `heuristic` | Manifest signatures are never verified (see M1-02). A known vendor (`openai`, `google_gemini`, `xai`) wins: `c2pa: OpenAI GPT-4o`. Otherwise an explicit AI claim marker (`trainedAlgorithmicMedia`) or a recognized but unsupported AI brand (Firefly, Midjourney, Stability, Ideogram, Leonardo, Flux, Recraft, Runway, …) becomes `unknown_ai_claim`. A non-AI C2PA manifest (e.g. a camera's provenance) is ignored. |
+| 5 | IPTC `xmp_digital_source_type` contains `trainedAlgorithmicMedia` | `heuristic` → `unknown_ai_claim` | Explicit "AI-generated" claim without a vendor: `xmp_digital_source_type=trainedAlgorithmicMedia`. |
+| 6 | No match | `none` → `unknown` | Evidence `no generator metadata`. |
+
+### Confidence meaning
+
+- **`strong`** — explicit structured metadata from an adapter or an exact generator/tool field naming a supported origin.
+- **`heuristic`** — an unverified C2PA claim, an XMP Credit match, a generic JSON field, or an AI claim whose vendor is unknown/unsupported.
+- **`none`** — no generator evidence; origin is `unknown`.
+
+## Vendor token matching
+
+- Matching is case-insensitive and uses whole-token boundaries for alphanumeric ends, so `xai` does not match inside `explanation` and `openai` does not match inside a longer word. Punctuation inside tokens (`x.ai`, `dall-e`, `dall·e`, `sd-webui`) is respected.
+- OpenAI: `openai`, `open ai`, `chatgpt`, `dall-e`, `dall·e`, `dalle`, `gpt-image`, `gpt-4o`, `gpt-4.1`, `gpt-5`.
+- Google Gemini/Imagen: `google gemini`, `gemini`, `google imagen`, `imagen`, `google ai studio`, `google deepmind`, `deepmind`, `vertex ai`, `nano banana`. Bare `google` is intentionally **not** matched (a Google Pixel camera C2PA manifest is not Gemini).
+- xAI: `xai`, `x.ai`, `grok`.
+- Local tools: `comfyui`/`comfy ui`; `automatic1111`/`a1111`/`sd-webui`/`stable-diffusion-webui`/`stable diffusion webui`/`sd.next`/`forge webui`; `invokeai`; `novelai`; `fooocus`.
+
+## What is intentionally ignored (false-positive guard)
+
+Vendor words in free-form prompt text must never match. The classifier never inspects:
+
+- `prompt`, `negative_prompt`, or `model` fields from `ExtractedMetadata`;
+- `parameters` payload text, `Description`, `comment`, `user_comment`, `workflow`, or other free-form prompt blocks as text (they are only used by the adapters to produce `source`/structured fields);
+- PNG/JPEG comments, XMP `Credit` for strong assignment, EXIF image descriptions, or C2PA ingredient/prompt strings as a primary signal beyond the heuristic C2PA rule.
+
+Consequences:
+
+- An A1111 image whose prompt says “OpenAI Gemini xAI” is classified `automatic1111` (`strong`), because its `parameters` block is direct local-tool metadata.
+- A generic JSON file whose prompt mentions every vendor but has no generator/software field is `unknown` (`none`).
+- An image with a camera C2PA manifest (no AI marker) and no other generator metadata is `unknown` (`none`).
+- A model filename is not treated as generator proof: the same model can run in different local or hosted tools.
+
+## Tests
+
+`crates/engine/tests/generator_origin.rs` covers (10 tests):
+
+- OpenAI (C2PA, XMP CreatorTool, EXIF Software, JSON generator);
+- Google Gemini/Imagen (C2PA, CreatorTool, Software/Nano Banana, and the bare-Google camera negative);
+- xAI/Grok (C2PA + structured field, and the `explanation` token-boundary negative);
+- all five local tools through the real adapters (`extract_metadata`) and through structured fields;
+- `unknown_ai_claim` (C2PA `trainedAlgorithmicMedia`, unsupported brand Firefly, XMP DigitalSourceType, XMP Credit heuristic);
+- `unknown` (empty metadata and a non-AI camera C2PA manifest);
+- precedence (local source and XMP beat C2PA; extras beat C2PA; C2PA vendor beats bare DigitalSourceType; non-AI C2PA falls through to DigitalSourceType);
+- negative false positives with vendor names in prompts/negative prompts/descriptions/comment/JSON prompt/parameters;
+- exact normalized value names for all origins and confidence levels.
+
+Run locally:
+
+```powershell
+cargo test -p meirai-lens-engine --test generator_origin
+cargo test --workspace
+```
