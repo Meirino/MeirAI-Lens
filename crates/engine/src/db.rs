@@ -3,7 +3,7 @@
 //! Connections are cheap; the Tauri layer opens short-lived readers while the
 //! indexer owns the single writer. WAL keeps browsing responsive during scans.
 
-use crate::model::{AppSettings, RootInfo, SavedFilter, SortKey};
+use crate::model::{AppSettings, RemovedRoot, RootInfo, SavedFilter, SortKey};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -258,9 +258,40 @@ pub fn list_roots(conn: &Connection) -> rusqlite::Result<Vec<RootInfo>> {
     rows.collect()
 }
 
-pub fn remove_root(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM roots WHERE id=?1", params![id])?;
-    Ok(())
+/// Remove a folder root and every catalog row belonging to it in one atomic
+/// transaction: favorites, images (which fires the FTS delete trigger), then
+/// the root itself. Original files on disk are never touched. Returns the
+/// removed root path and image count for UI confirmation.
+pub fn remove_root(conn: &Connection, id: i64) -> rusqlite::Result<Option<RemovedRoot>> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(path) = tx
+        .query_row("SELECT path FROM roots WHERE id=?1", params![id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    tx.execute(
+        "DELETE FROM favorites WHERE image_id IN (SELECT id FROM images WHERE root_id=?1)",
+        params![id],
+    )?;
+    let removed_images = tx.execute("DELETE FROM images WHERE root_id=?1", params![id])? as u64;
+    tx.execute("DELETE FROM roots WHERE id=?1", params![id])?;
+    tx.commit()?;
+    Ok(Some(RemovedRoot {
+        id,
+        path,
+        removed_images,
+    }))
+}
+
+/// Image IDs belonging to a root; used before removal to cancel queued
+/// thumbnail/preview jobs for those images.
+pub fn image_ids_for_root(conn: &Connection, root_id: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare("SELECT id FROM images WHERE root_id=?1")?;
+    let rows = stmt.query_map(params![root_id], |r| r.get(0))?;
+    rows.collect()
 }
 
 pub fn set_root_online(conn: &Connection, id: i64, online: bool) -> rusqlite::Result<()> {

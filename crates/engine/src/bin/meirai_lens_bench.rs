@@ -9,6 +9,7 @@
 //!   meirai-lens-bench queue-build --db <catalog.sqlite> --cache <dir> [--workers 1]
 //!   meirai-lens-bench prune-cache --db <catalog.sqlite> --cache <dir> [--budget-mb 2048]
 //!   meirai-lens-bench search-bench --db <catalog.sqlite> [--label <name>]
+//!   meirai-lens-bench remove-root --db <catalog.sqlite> [--root-id N]
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -16,7 +17,9 @@
 //! Every artifact (catalog, caches, results JSON) is written beneath `--out`
 //! or `--data-dir`. No synthetic catalogs or generated images are used.
 
-use meirai_lens_engine::db::{add_root, list_roots, now_ms, open_catalog, open_reader};
+use meirai_lens_engine::db::{
+    add_root, image_ids_for_root, list_roots, now_ms, open_catalog, open_reader, remove_root,
+};
 use meirai_lens_engine::index::{
     enqueue_background_thumbs, scan_root_with_options, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
 };
@@ -878,6 +881,37 @@ fn main() {
         if let Some(label) = opt(&opts, "label") {
             println!("label: {label}");
         }
+        return;
+    }
+    if cmd == "remove-root" {
+        let db = opt(&opts, "db").expect("--db is required for remove-root");
+        let conn = open_catalog(Path::new(&db)).expect("open catalog");
+        let root_id: i64 = match opt(&opts, "root-id").and_then(|s| s.parse().ok()) {
+            Some(id) => id,
+            None => list_roots(&conn)
+                .expect("list roots")
+                .first()
+                .map(|r| r.id)
+                .expect("no roots in catalog"),
+        };
+        let ids = image_ids_for_root(&conn, root_id).expect("list root image ids");
+        let bytes_before = db_file_size(Path::new(&db));
+        let started = Instant::now();
+        let removed = remove_root(&conn, root_id)
+            .expect("remove root")
+            .expect("root does not exist");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let remaining = list_roots(&conn).map(|r| r.len()).unwrap_or(0);
+        println!(
+            "remove-root: db={db} root_id={root_id} path={} queued_ids={} removed_images={} remaining_roots={} catalog_mb_before={:.1} catalog_mb_after={:.1} elapsed_ms={:.2}",
+            removed.path,
+            ids.len(),
+            removed.removed_images,
+            remaining,
+            bytes_before as f64 / (1024.0 * 1024.0),
+            db_file_size(Path::new(&db)) as f64 / (1024.0 * 1024.0),
+            elapsed_ms
+        );
         return;
     }
     if cmd == "prune-cache" {

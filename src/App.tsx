@@ -15,16 +15,19 @@ import type {
   CardDensity,
   ImageCard as ImageCardType,
   LibraryStatus,
+  RootInfo,
   SavedFilter,
   SortKey,
   ViewMode,
 } from "./types";
 import {
   addQueryToken,
+  basename,
   removeQueryToken,
   splitQueryTokens,
 } from "./lib/format";
 import { Sidebar } from "./components/Sidebar";
+import { RemoveRootDialog } from "./components/RemoveRootDialog";
 import { TopBar } from "./components/TopBar";
 import { Gallery } from "./components/Gallery";
 import { DetailOverlay } from "./components/DetailOverlay";
@@ -92,6 +95,9 @@ export default function App() {
   const [detailId, setDetailId] = useState<number | null>(null);
   const [quickId, setQuickId] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
+  const [removingRoot, setRemovingRoot] = useState<RootInfo | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const [focusTick, setFocusTick] = useState(0);
   const [toast, setToast] = useState<{ message: string; kind: "ok" | "error" } | null>(null);
 
@@ -482,6 +488,45 @@ export default function App() {
       .catch((e) => notifyRef.current(String(e), "error"));
   }, [refreshStatusNow]);
 
+  const handleRemoveFolderRequest = useCallback((root: RootInfo) => {
+    setRemoveError(null);
+    setRemovingRoot(root);
+  }, []);
+
+  const handleCancelRemoveFolder = useCallback(() => {
+    if (removing) return;
+    setRemovingRoot(null);
+    setRemoveError(null);
+  }, [removing]);
+
+  const handleConfirmRemoveFolder = useCallback(async () => {
+    if (!removingRoot || removing) return;
+    const target = removingRoot;
+    setRemoving(true);
+    setRemoveError(null);
+    try {
+      const result = await api.removeRoot(target.id);
+      setRemovingRoot(null);
+      setDetailId(null);
+      setQuickId(null);
+      pendingFavoritesRefreshRef.current = false;
+      pendingListRefreshRef.current = false;
+      overlayIdsRef.current = { detailId: null, quickId: null };
+      syncVisibleImages([]);
+      clearImageUrlCaches();
+      await refreshStatusNow();
+      setDataVersion((v) => v + 1);
+      const removedLabel = `${result.removedImages.toLocaleString("en-US")} ${
+        result.removedImages === 1 ? "image" : "images"
+      }`;
+      notifyRef.current(`Removed ${basename(result.path)} (${removedLabel})`);
+    } catch (e) {
+      setRemoveError(String(e));
+    } finally {
+      setRemoving(false);
+    }
+  }, [removingRoot, removing, syncVisibleImages, refreshStatusNow]);
+
   const handleRemoveToken = useCallback(
     (token: string) => {
       if (view === "favorites" && token === "is:favorite") {
@@ -559,11 +604,13 @@ export default function App() {
         activeView={view}
         activeFilterId={activeFilterId}
         adding={adding}
+        removing={removing}
         onGallery={openGallery}
         onFavorites={openFavorites}
         onApplyFilter={handleApplyFilter}
         onDeleteFilter={handleDeleteFilter}
         onAddFolder={handleAddFolder}
+        onRemoveFolder={handleRemoveFolderRequest}
         onRescan={handleRescan}
         onExpand={() => setSidebarExpanded(true)}
       />
@@ -773,6 +820,16 @@ export default function App() {
           onToggleFavorite={(card) => void toggleFavorite(card)}
           onReveal={handleReveal}
           onOpenExternal={handleOpenExternal}
+        />
+      )}
+
+      {removingRoot && (
+        <RemoveRootDialog
+          root={removingRoot}
+          removing={removing}
+          error={removeError}
+          onCancel={handleCancelRemoveFolder}
+          onConfirm={() => void handleConfirmRemoveFolder()}
         />
       )}
 

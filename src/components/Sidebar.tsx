@@ -5,9 +5,10 @@ import {
   Images,
   Lock,
   RefreshCw,
+  Trash2,
   X,
 } from "lucide-react";
-import type { LibraryStatus, SavedFilter, ViewMode } from "../types";
+import type { LibraryStatus, RootInfo, SavedFilter, ViewMode } from "../types";
 import { basename } from "../lib/format";
 import { BrandMark } from "./BrandMark";
 
@@ -18,11 +19,13 @@ interface Props {
   activeView: ViewMode;
   activeFilterId: number | null;
   adding: boolean;
+  removing: boolean;
   onGallery: () => void;
   onFavorites: () => void;
   onApplyFilter: (filter: SavedFilter) => void;
   onDeleteFilter: (id: number) => void;
   onAddFolder: () => void;
+  onRemoveFolder: (root: RootInfo) => void;
   onRescan: () => void;
   onExpand: () => void;
 }
@@ -34,11 +37,13 @@ export function Sidebar({
   activeView,
   activeFilterId,
   adding,
+  removing,
   onGallery,
   onFavorites,
   onApplyFilter,
   onDeleteFilter,
   onAddFolder,
+  onRemoveFolder,
   onRescan,
   onExpand,
 }: Props) {
@@ -160,6 +165,22 @@ export function Sidebar({
                   />
                   <span className="side-root-name">{basename(root.path)}</span>
                   <span className="side-root-count">{root.imageCount.toLocaleString("en-US")}</span>
+                  <button
+                    type="button"
+                    className="side-root-remove"
+                    aria-label={`Remove folder ${basename(root.path)}`}
+                    title={
+                      scanning
+                        ? "Wait for the current scan to finish"
+                        : removing
+                          ? "Removing a folder…"
+                          : "Remove folder from library"
+                    }
+                    disabled={scanning || removing}
+                    onClick={() => onRemoveFolder(root)}
+                  >
+                    <Trash2 size={13} strokeWidth={1.8} />
+                  </button>
                 </div>
               ))}
             </div>
@@ -167,7 +188,7 @@ export function Sidebar({
               <button
                 type="button"
                 className="btn btn-quiet btn-small"
-                disabled={adding || scanning}
+                disabled={adding || scanning || removing}
                 title={scanning ? "Wait for the current scan to finish" : "Add an image folder"}
                 onClick={onAddFolder}
               >
@@ -176,7 +197,7 @@ export function Sidebar({
               <button
                 type="button"
                 className="btn btn-quiet btn-small"
-                disabled={scanning || (status?.roots ?? []).length === 0}
+                disabled={scanning || removing || (status?.roots ?? []).length === 0}
                 title={scanning ? "Scan already running" : "Scan all folders again"}
                 onClick={onRescan}
               >

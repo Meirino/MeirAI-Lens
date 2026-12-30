@@ -88,6 +88,12 @@ export interface RootInfo {
   indexedCount: number;
 }
 
+export interface RemovedRoot {
+  id: number;
+  path: string;
+  removedImages: number;
+}
+
 export interface ScanStatus {
   running: boolean;
   phase: string;

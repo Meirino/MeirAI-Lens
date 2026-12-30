@@ -424,6 +424,42 @@ a:focus-visible,
   font-variant-numeric: tabular-nums;
 }
 
+.side-root-remove {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  opacity: 0;
+  margin-right: -4px;
+}
+
+.side-root:hover .side-root-remove,
+.side-root:focus-within .side-root-remove {
+  opacity: 1;
+}
+
+.side-root-remove:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--surface-3);
+}
+
+.side-root-remove:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+@media (hover: none) {
+  .side-root-remove {
+    opacity: 1;
+  }
+}
+
 .side-folder-actions {
   display: flex;
   gap: 4px;
@@ -557,6 +593,17 @@ a:focus-visible,
   background: var(--surface-2);
   border-color: transparent;
   color: var(--text);
+}
+
+.btn-danger {
+  background: rgba(255, 138, 138, 0.12);
+  border-color: rgba(255, 138, 138, 0.38);
+  color: #ffc9c9;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(255, 138, 138, 0.2);
+  border-color: rgba(255, 138, 138, 0.55);
 }
 
 .btn-small {
@@ -1695,6 +1742,117 @@ button.meta-value.is-link.is-clamped {
 
 .raw-error {
   color: var(--danger);
+}
+
+/* ------------------------------------------------------------------ */
+/* Confirm removal dialog                                             */
+/* ------------------------------------------------------------------ */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(5, 6, 7, 0.66);
+  backdrop-filter: blur(2px);
+}
+
+.confirm-dialog {
+  width: min(440px, 100%);
+  padding: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+  color: var(--text);
+}
+
+.confirm-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.confirm-dialog-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 138, 138, 0.28);
+  border-radius: 9px;
+  background: rgba(255, 138, 138, 0.1);
+  color: var(--danger);
+}
+
+.confirm-dialog h2 {
+  margin: 1px 0 3px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.confirm-dialog-lead {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-lead strong {
+  color: var(--text-soft);
+  font-weight: 600;
+}
+
+.confirm-folder-path {
+  margin: 14px 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--canvas-deep);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.confirm-dialog-note {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.confirm-dialog-note p {
+  margin: 0;
+}
+
+.confirm-dialog-note strong {
+  color: var(--text-soft);
+  font-weight: 600;
+}
+
+.confirm-dialog-error {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 138, 138, 0.38);
+  border-radius: 7px;
+  background: rgba(255, 138, 138, 0.08);
+  color: #ffc9c9;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
 }
 
 /* ------------------------------------------------------------------ */

@@ -131,6 +131,17 @@ pub struct RootInfo {
     pub indexed_count: i64,
 }
 
+/// Result of removing one folder root from the catalog. Original files on
+/// disk are never touched; only catalog rows (images, favorites, FTS entries)
+/// belonging to the root are deleted.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedRoot {
+    pub id: i64,
+    pub path: String,
+    pub removed_images: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStatus {

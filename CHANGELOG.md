@@ -3,6 +3,42 @@
 All notable changes to MeirAI Lens are documented here. Releases follow the
 `0.<GitHub milestone number>.<completed issues on that milestone>` scheme.
 
+## v0.2.15 — 2026-12-30
+
+### Added
+
+- **Live folder removal:** each folder in the sidebar now has a Remove button
+  that opens a confirmation dialog showing the full path, indexed image count,
+  and a clear warning that original files on disk are never modified while the
+  folder's catalog rows, favorites and cached thumbnails are removed.
+- Removal is atomic in SQLite: favorites, images (firing the FTS delete trigger
+  and keeping the search index consistent), and the root row are deleted in one
+  transaction; other roots, saved filters and settings stay untouched.
+- Scan coordination: removal is refused while a scan is running, and new or
+  watcher-triggered scans cannot start during removal. The UI disables folder
+  actions while scanning/removing and shows the backend error in the dialog if
+  a watcher scan races a click.
+- Thumbnail queue cleanup: queued/backoff jobs for removed images are dropped,
+  in-flight renders discard outputs for removed images, and orphaned
+  thumbnail/preview cache files are pruned in the background. No restart is
+  required.
+- UI refresh: overlays close, image URL caches clear, viewport cache protection
+  resets, and the gallery/search view and status reload immediately; removing
+  the last folder shows the welcome screen.
+- Benchmark subcommand `meirai-lens-bench remove-root --db <catalog.sqlite>
+  [--root-id N]`. Measured on copies of the real catalogs: **71.19 ms** for
+  1,341 images (fast SSD catalog) and **1,102.12 ms** for 22,491 images (cold
+  HDD catalog, including FTS cleanup); removal runs off the UI thread.
+
+### Verification
+
+- `cargo test --workspace`: 68 tests passed (new root-removal test verifies
+  catalog, favorites, FTS integrity, other-root preservation, untouched files,
+  saved filters, and clean re-add; thumbnail unit test verifies queued,
+  in-flight, visible and failure cleanup for removed images).
+- `npm.cmd run build`: passed.
+- `cargo fmt --all -- --check`: clean.
+
 ## v0.2.14 — 2026-12-30
 
 **Phase 1 complete** — Milestone 1 (Indexing, cache & generator origin),

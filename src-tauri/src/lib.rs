@@ -5,9 +5,9 @@
 //! portable `meirai-lens-engine` crate.
 
 use meirai_lens_engine::db::{
-    self, add_root as db_add_root, favorite_count, list_roots, list_saved_filters, load_settings,
-    open_catalog, open_reader, remove_root, save_filter, set_favorite, set_root_online,
-    store_setting, total_images,
+    self, add_root as db_add_root, favorite_count, image_ids_for_root, list_roots,
+    list_saved_filters, load_settings, open_catalog, open_reader, remove_root, save_filter,
+    set_favorite, set_root_online, store_setting, total_images,
 };
 use meirai_lens_engine::index::{
     backfill_stale_metadata, enqueue_background_thumbs, get_image_detail, image_source,
@@ -15,8 +15,8 @@ use meirai_lens_engine::index::{
     BackfillOptions, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
 };
 use meirai_lens_engine::model::{
-    AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RootInfo, SavedFilter,
-    ScanStatus, SearchRequest, SearchResponse, SortKey, PREVIEW_SPEC, THUMB_SPEC,
+    AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RemovedRoot, RootInfo,
+    SavedFilter, ScanStatus, SearchRequest, SearchResponse, SortKey, PREVIEW_SPEC, THUMB_SPEC,
 };
 use meirai_lens_engine::search::{search_images as engine_search_images, SearchError};
 use meirai_lens_engine::thumbs::{cache_abs_path, CachePruneReport, ThumbService};
@@ -36,6 +36,38 @@ struct ScanController {
     running: AtomicBool,
     pending: AtomicBool,
     completed_seq: AtomicU64,
+    /// Serializes scan starts against root removal. A scan cannot start while
+    /// `removing` is set, and removal refuses to run while a scan is active.
+    lifecycle: Mutex<()>,
+    removing: AtomicBool,
+}
+
+/// RAII reset for the `removing` lifecycle flag.
+struct RemovingGuard(Arc<ScanController>);
+
+impl RemovingGuard {
+    fn acquire(scan: Arc<ScanController>) -> Result<Self, String> {
+        {
+            let _lifecycle = scan
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if scan.running.load(Ordering::SeqCst) {
+                return Err(
+                    "A folder scan is in progress. Wait for it to finish, then remove the folder."
+                        .into(),
+                );
+            }
+            scan.removing.store(true, Ordering::SeqCst);
+        }
+        Ok(Self(scan))
+    }
+}
+
+impl Drop for RemovingGuard {
+    fn drop(&mut self) {
+        self.0.removing.store(false, Ordering::SeqCst);
+    }
 }
 
 struct AppState {
@@ -226,6 +258,15 @@ fn update_status(scan: &ScanController, f: impl FnOnce(&mut ScanStatus)) {
 /// arrives mid-scan is remembered and starts automatically when the current
 /// scan/thumbnail pass finishes.
 fn trigger_scan(db_path: PathBuf, thumbs: Arc<ThumbService>, scan: Arc<ScanController>) -> bool {
+    let _lifecycle = scan
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if scan.removing.load(Ordering::SeqCst) {
+        // Folder removal owns catalog mutation right now; do not start a scan
+        // that could race the delete. Watcher events re-trigger on later bursts.
+        return false;
+    }
     if scan.running.swap(true, Ordering::SeqCst) {
         scan.pending.store(true, Ordering::SeqCst);
         return false;
@@ -238,6 +279,7 @@ fn trigger_scan(db_path: PathBuf, thumbs: Arc<ThumbService>, scan: Arc<ScanContr
             ..Default::default()
         };
     });
+    drop(_lifecycle);
     std::thread::Builder::new()
         .name("afb-scan".into())
         .spawn(move || {
@@ -684,14 +726,60 @@ fn rescan(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-async fn remove_root_cmd(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+async fn remove_root_cmd(state: State<'_, AppState>, id: i64) -> Result<RemovedRoot, String> {
+    // Reject removal while a scan is active and block new/watcher scans until
+    // the catalog delete and queue cleanup have finished.
+    let _removing = RemovingGuard::acquire(state.scan.clone())?;
     let db_path = state.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
-        remove_root(&conn, id).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let (removed, removed_ids) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(RemovedRoot, Vec<i64>), String> {
+            let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
+            let ids = image_ids_for_root(&conn, id).map_err(|e| e.to_string())?;
+            let removed = remove_root(&conn, id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Folder is no longer in the library".to_string())?;
+            Ok((removed, ids))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    // Drop queued/backoff jobs for the removed images and forget their viewport
+    // protection. In-flight workers cancel and discard any cache output.
+    let removed_set: HashSet<i64> = removed_ids.into_iter().collect();
+    state.thumbs.drop_images(&removed_set);
+
+    // If the last folder was removed, reflect the empty library in status.
+    if let Ok(conn) = open_reader(&state.db_path) {
+        if list_roots(&conn)
+            .map(|roots| roots.is_empty())
+            .unwrap_or(false)
+        {
+            update_status(&state.scan, |s| {
+                s.phase = "idle".into();
+                s.message = "No folders yet".into();
+                s.roots_total = 0;
+                s.thumbs_done = 0;
+                s.thumbs_total = 0;
+            });
+        }
+    }
+
+    // Reclaim orphaned thumbnail/preview cache files in the background after
+    // cancelled in-flight renders (if any) have finished writing/cleanup.
+    let cleanup_db = state.db_path.clone();
+    let cleanup_thumbs = state.thumbs.clone();
+    let cleanup_ids = removed_set;
+    if !cleanup_ids.is_empty() {
+        let _ = std::thread::Builder::new()
+            .name("afb-cache-clean".into())
+            .spawn(move || {
+                cleanup_thumbs.wait_images_done(&cleanup_ids, Duration::from_secs(15));
+                if let Err(err) = prune_cache_with_catalog(&cleanup_db, &cleanup_thumbs) {
+                    eprintln!("MeirAI Lens: cache prune after folder removal failed: {err}");
+                }
+            });
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -1077,6 +1165,8 @@ pub fn run() {
                 running: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 completed_seq: AtomicU64::new(0),
+                lifecycle: Mutex::new(()),
+                removing: AtomicBool::new(false),
             });
             let ui_ready = Arc::new(AtomicBool::new(false));
             let ui_io_busy = Arc::new(AtomicUsize::new(0));

@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "meirai-lens"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "meirai-lens-engine",
  "serde",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "meirai-lens-engine"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "fast_image_resize",
  "flate2",

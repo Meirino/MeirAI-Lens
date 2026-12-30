@@ -277,6 +277,10 @@ struct State {
     low_q: VecDeque<String>,
     waiters: HashMap<String, Vec<Sender<Result<PathBuf, String>>>>,
     failures: HashMap<String, FailureState>,
+    /// Cache keys of in-flight jobs whose image was removed from the catalog.
+    /// Workers discard any output they already wrote instead of leaving an
+    /// orphan cache file behind.
+    cancelled_keys: HashSet<String>,
     /// Image IDs currently in the UI viewport (protected from LRU pruning).
     visible_ids: HashSet<i64>,
     shutdown: bool,
@@ -342,6 +346,7 @@ impl ThumbService {
                 low_q: VecDeque::new(),
                 waiters: HashMap::new(),
                 failures: HashMap::new(),
+                cancelled_keys: HashSet::new(),
                 visible_ids: HashSet::new(),
                 shutdown: false,
             }),
@@ -478,6 +483,70 @@ impl ThumbService {
         if let Ok(mut state) = self.inner.state.lock() {
             state.visible_ids.clear();
             state.visible_ids.extend(ids);
+        }
+    }
+
+    /// Drop queued/backoff work for images that were removed from the catalog
+    /// (for example when a folder root is removed). Queued entries wake their
+    /// waiters with an error immediately; in-flight workers discard any cache
+    /// file they produce for a removed image instead of leaving an orphan.
+    pub fn drop_images(&self, ids: &HashSet<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.visible_ids.retain(|id| !ids.contains(id));
+            state
+                .failures
+                .retain(|_, failure| !ids.contains(&failure.id));
+            let keys: Vec<String> = state
+                .entries
+                .iter()
+                .filter(|(_, entry)| ids.contains(&entry.job.id))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                let in_flight = state
+                    .entries
+                    .get(&key)
+                    .map(|entry| entry.in_flight)
+                    .unwrap_or(false);
+                if in_flight {
+                    state.cancelled_keys.insert(key);
+                } else if state.entries.remove(&key).is_some() {
+                    if let Some(waiters) = state.waiters.remove(&key) {
+                        for tx in waiters {
+                            let _ = tx.send(Err("image was removed from the catalog".into()));
+                        }
+                    }
+                }
+            }
+            self.inner.cv.notify_all();
+        }
+    }
+
+    /// Wait until no queued/in-flight job belongs to any removed image ID.
+    /// Used before an orphan cache prune so cancelled in-flight renders have
+    /// already cleaned up their outputs. Returns false if the timeout expires.
+    pub fn wait_images_done(&self, ids: &HashSet<i64>, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let Ok(state) = self.inner.state.lock() else {
+                    return true;
+                };
+                if !state
+                    .entries
+                    .values()
+                    .any(|entry| ids.contains(&entry.job.id))
+                {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -837,7 +906,7 @@ fn pop_next(inner: &Inner) -> Option<Job> {
 
 fn worker_loop(inner: Arc<Inner>) {
     while let Some(job) = pop_next(&inner) {
-        let result: Result<PathBuf, String> = (|| {
+        let mut result: Result<PathBuf, String> = (|| {
             if job.dst.is_file() {
                 return Ok(job.dst.clone()); // another job produced it
             }
@@ -845,17 +914,25 @@ fn worker_loop(inner: Arc<Inner>) {
             Ok(job.dst.clone())
         })();
         inner.active.fetch_sub(1, Ordering::Relaxed);
-        let ok = result.is_ok();
-        if ok {
-            inner.completed.fetch_add(1, Ordering::Relaxed);
-        } else {
-            inner.failed.fetch_add(1, Ordering::Relaxed);
-        }
         if let Ok(mut state) = inner.state.lock() {
+            let cancelled = state.cancelled_keys.remove(&job.cache_key);
+            if cancelled {
+                if result.is_ok() {
+                    let _ = fs::remove_file(&job.dst);
+                }
+                result = Err("image was removed from the catalog".into());
+            }
+            let ok = result.is_ok();
             if ok {
+                inner.completed.fetch_add(1, Ordering::Relaxed);
                 clear_failure(&mut state.failures, &job);
-            } else if let Err(err) = &result {
-                record_failure(&mut state.failures, &job, err, &inner.retry_policy);
+            } else {
+                inner.failed.fetch_add(1, Ordering::Relaxed);
+                if !cancelled {
+                    if let Err(err) = &result {
+                        record_failure(&mut state.failures, &job, err, &inner.retry_policy);
+                    }
+                }
             }
             state.entries.remove(&job.cache_key);
             if let Some(waiters) = state.waiters.remove(&job.cache_key) {
@@ -864,6 +941,10 @@ fn worker_loop(inner: Arc<Inner>) {
                 }
             }
             inner.cv.notify_all();
+        } else if result.is_ok() {
+            inner.completed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            inner.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1000,6 +1081,69 @@ mod tests {
         assert!(completed >= 12);
         let expected = cache_abs_path(&cache, 100, 10, 100, THUMB_SPEC);
         assert!(expected.is_file());
+    }
+
+    #[test]
+    fn drop_images_clears_queue_visible_and_cancels_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let svc = ThumbService::new(cache.clone(), 1);
+        // Stop worker threads so the test controls the queue state exactly.
+        svc.shutdown();
+        // The service clamps shutdown state, so build queued/in-flight entries
+        // directly through the shared state after shutdown.
+        let make_job = |key: &str, in_flight_key: &str| Job {
+            cache_key: in_flight_key.to_string(),
+            src: dir.path().join("source.png"),
+            dst: cache.join(key),
+            spec: RenderSpec::thumb(),
+            id: 7,
+            spec_name: THUMB_SPEC,
+        };
+        let inflight_key = "inflight-key".to_string();
+        let queued_key = "queued-key".to_string();
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut state = svc.inner.state.lock().unwrap();
+            state.visible_ids.insert(7);
+            state.failures.insert(
+                inflight_key.clone(),
+                FailureState {
+                    id: 7,
+                    spec_name: THUMB_SPEC,
+                    attempts: 1,
+                    next_retry_at: Instant::now(),
+                    last_error: "transient".into(),
+                },
+            );
+            state.entries.insert(
+                inflight_key.clone(),
+                JobEntry {
+                    job: make_job("7_inflight.jpg", &inflight_key),
+                    high: false,
+                    in_flight: true,
+                },
+            );
+            state.entries.insert(
+                queued_key.clone(),
+                JobEntry {
+                    job: make_job("7_queued.jpg", &queued_key),
+                    high: false,
+                    in_flight: false,
+                },
+            );
+            state.waiters.insert(queued_key.clone(), vec![tx]);
+        }
+
+        let ids: HashSet<i64> = [7].into_iter().collect();
+        svc.drop_images(&ids);
+        let state = svc.inner.state.lock().unwrap();
+        assert!(!state.visible_ids.contains(&7));
+        assert!(state.failures.is_empty());
+        assert!(state.cancelled_keys.contains(&inflight_key));
+        assert!(state.entries.contains_key(&inflight_key));
+        assert!(!state.entries.contains_key(&queued_key));
+        assert!(matches!(rx.try_recv(), Ok(Err(msg)) if msg.contains("removed from the catalog")));
     }
 
     #[test]
