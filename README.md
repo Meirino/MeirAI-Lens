@@ -2,7 +2,7 @@
 
 A fast, local-first, **read-only** desktop browser for AI-generated images. It recursively indexes multiple folders, reads generation metadata straight from each file, and lets you search prompts and structured fields without uploading anything or modifying your images.
 
-This repository contains **MeirAI Lens v0.2.0**: the completed Phase 0 validation spike, rebranded and packaged as a Windows desktop app with a Rust engine, real-data benchmark harness, and a Tauri 2 + React UI.
+This repository contains **MeirAI Lens v0.2.6**: the completed Phase 0 validation spike, rebranded and packaged as a Windows desktop app with a Rust engine, real-data benchmark harness, and a Tauri 2 + React UI.
 
 - **Benchmarks** run read-only against real local libraries: `C:\Users\JJMei\ComfyUI\output` (1,325 supported images, 2.07 GB, fast SSD) and `J:\Imagenes\AI Slop` (22,491 supported images, 42.34 GB, cold HDD). No synthetic catalogs are used for benchmark measurements.
 - **Committed screenshots and UI smoke tests** use a safe synthetic demo library (`demo/images/`, 21 procedural illustrations with realistic metadata). No real collection images or screenshots are published in this repository.
@@ -86,11 +86,11 @@ The catalog and thumbnail cache are stored outside image folders. Nothing inside
 
 ### Built executable
 
-`npx.cmd tauri build` produces (v0.2.0):
+`npx.cmd tauri build` produces (v0.2.6):
 
 - `target\release\meirai-lens.exe` — release executable
-- `target\release\bundle\msi\MeirAI Lens_0.2.0_x64_en-US.msi` — MSI installer (~4.7 MiB)
-- `target\release\bundle\nsis\MeirAI Lens_0.2.0_x64-setup.exe` — NSIS installer (~3.3 MiB)
+- `target\release\bundle\msi\MeirAI Lens_0.2.6_x64_en-US.msi` — MSI installer (~4.7 MiB)
+- `target\release\bundle\nsis\MeirAI Lens_0.2.6_x64-setup.exe` — NSIS installer (~3.3 MiB)
 
 See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evidence and measured benchmark results.
 
