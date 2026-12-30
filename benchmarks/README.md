@@ -30,7 +30,7 @@ Every row has the same columns. Leave a field blank when that metric was not mea
 | `app_version` | `Cargo.toml` / package version used for the run |
 | `parser_version` | `PARSER_VERSION` in `crates/engine/src/metadata.rs` |
 | `label` | Benchmark `--label` or descriptive run label |
-| `kind` | `all`, `seed-app`, `scan-sweep`, `queue-build`, or `tti` (`scan-sweep` is a fresh `seed-app --no-thumbs --scan-workers N` metadata scan used for worker-count comparison) |
+| `kind` | `all`, `seed-app`, `scan-sweep`, `queue-build`, `cache-prune`, or `tti` (`scan-sweep` is a fresh `seed-app --no-thumbs --scan-workers N` metadata scan used for worker-count comparison; `cache-prune` is `meirai-lens-bench prune-cache`) |
 | `library` | `fast_ssd` or `cold_hdd` |
 | `disk` | `ssd` or `hdd` |
 | `image_count` | Supported images seen by the run |
@@ -50,6 +50,7 @@ Every row has the same columns. Leave a field blank when that metric was not mea
 | `search_text_p50_ms` | `text_broad_masterpiece` (broad text search) p50 in ms |
 | `search_text_p95_ms` | `text_broad_masterpiece` p95 in ms |
 | `tti_s` | Time-to-interactive: first gallery cards rendered in the release app over CDP, in seconds (median where multiple probes exist; range in `notes`) |
+| `prune_ms` | Cache prune pass wall time in ms (`cache-prune` rows; see `notes` for scanned/removed counts and budget) |
 | `notes` | Run-specific caveats and measurement details |
 | `raw_results` | Local path to `results.json` or log under `bench-out/` |
 
@@ -64,6 +65,7 @@ The initial ledger records the existing real-data baselines:
 - **After M1-02** (`3fb9ba4`): `fast_ssd` and `cold_hdd` `all` runs after container metadata readers.
 - **Phase 1 seed/warm/queue/TTI**: fresh and warm `seed-app` scans (fast/cold), `queue-build` fresh/cached (fast) and fresh (cold), and release-app TTI probes (fast/cold).
 - **M1-07/M1-09 scan pipeline** (`b708f5b`, app `0.2.8`, parser `3`): `scan-sweep` worker sweep on fast SSD (1/2/4/6/8 workers) and cold HDD (2/4 sweep, final 2-worker chunked pass), unchanged-start scan rows for both libraries, and a new fast `all` run at the default 2 scan workers. The cold HDD rows are intentionally marked mixed/seek-thrash in `notes`; see `docs/phase-1-report.md` for the full comparison.
+- **M1-13/M1-14 Phase 1 final** (`979068a`, tag `v0.2.14`, app `0.2.14`, parser `3`): final fast/cold `all` runs (generator coverage, search, thumbnails), unchanged-start rows, queue-build fresh/cached, and `cache-prune` timings under budget (16.47 ms) and an over-budget 1 MiB copy (179.95 ms). `docs/phase-1-report.md` has the full comparison and the HDD/search regression notes.
 
 ## Adding a new run
 
