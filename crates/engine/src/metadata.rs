@@ -15,6 +15,14 @@ pub const PARSER_VERSION: u32 = 1;
 
 const MAX_TEXT_BLOCK: usize = 16 * 1024 * 1024;
 const MAX_DECOMPRESSED: usize = 32 * 1024 * 1024;
+/// Maximum number of C2PA manifest bytes read from a PNG `caBX`, JPEG APP11,
+/// or WebP `C2PA` payload. Larger manifests are clipped and marked truncated;
+/// signatures are never verified and no pixel data is touched.
+const MAX_C2PA_MANIFEST: usize = 128 * 1024;
+/// Maximum size of the human-readable C2PA preview stored in a raw block.
+const MAX_C2PA_PREVIEW_CHARS: usize = 32 * 1024;
+/// XMP field extraction scans only a bounded prefix of the XMP packet.
+const MAX_XMP_FIELD_SCAN: usize = 256 * 1024;
 pub const MAX_SEARCH_EXTRA_CHARS: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +188,32 @@ fn read_png(
                 file.seek(SeekFrom::Current(4)).map_err(|e| e.to_string())?;
             }
             b"IEND" => break,
+            b"caBX" => {
+                // C2PA manifest store: read a capped prefix only, then seek over
+                // the remainder. This chunk is metadata, never pixel data.
+                let read_len = len.min(MAX_C2PA_MANIFEST);
+                let mut data = vec![0u8; read_len];
+                if read_len > 0 {
+                    file.read_exact(&mut data).map_err(|e| e.to_string())?;
+                }
+                file.seek(SeekFrom::Current((len - read_len + 4) as i64))
+                    .map_err(|e| e.to_string())?;
+                push_c2pa_block(&mut out.blocks, &data, len > read_len);
+            }
+            b"eXIf" => {
+                if len > max_block {
+                    file.seek(SeekFrom::Current((len + 4) as i64))
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+                let mut data = vec![0u8; len];
+                file.read_exact(&mut data).map_err(|e| e.to_string())?;
+                file.seek(SeekFrom::Current(4)).map_err(|e| e.to_string())?;
+                let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(&data);
+                for block in exif_text_blocks(tiff) {
+                    push_block(&mut out.blocks, block);
+                }
+            }
             b"tEXt" | b"zTXt" | b"iTXt" => {
                 if len > max_block {
                     file.seek(SeekFrom::Current((len + 4) as i64))
@@ -190,7 +224,11 @@ fn read_png(
                 file.read_exact(&mut data).map_err(|e| e.to_string())?;
                 file.seek(SeekFrom::Current(4)).map_err(|e| e.to_string())?;
                 if let Ok(block) = parse_png_text(&typ, &data, max_block, max_decompressed) {
-                    push_block(&mut out.blocks, block);
+                    if block.key == "xmp" || block.format == "xml" {
+                        push_xmp_blocks(&mut out.blocks, &block.text, max_block);
+                    } else {
+                        push_block(&mut out.blocks, block);
+                    }
                 }
             }
             _ => {
@@ -209,7 +247,10 @@ fn parse_png_text(
     max_decompressed: usize,
 ) -> Result<RawBlock, String> {
     let nul = data.iter().position(|&b| b == 0).ok_or("missing keyword")?;
-    let key = String::from_utf8_lossy(&data[..nul]).to_string();
+    let mut key = String::from_utf8_lossy(&data[..nul]).to_string();
+    if key.eq_ignore_ascii_case("XML:com.adobe.xmp") {
+        key = "xmp".into();
+    }
     let rest = &data[nul + 1..];
     let text = match typ {
         b"tEXt" => decode_text(rest),
@@ -268,6 +309,220 @@ fn push_block(blocks: &mut Vec<RawBlock>, block: RawBlock) {
     blocks.push(RawBlock { key, ..block });
 }
 
+/// Build a bounded, human-readable preview of a C2PA manifest. The manifest is
+/// usually CBOR/JUMBF binary; printable strings contain the useful fields
+/// (`c2pa.claim_generator`, issuer, actions, JSON payloads) without storing the
+/// full binary or verifying signatures.
+fn c2pa_preview(bytes: &[u8], truncated: bool) -> (String, usize) {
+    let mut out = String::new();
+    if truncated {
+        out.push_str(&format!(
+            "C2PA manifest preview ({} bytes read, truncated at 128 KiB; signature not verified; printable strings only)\n",
+            bytes.len()
+        ));
+    } else {
+        out.push_str(&format!(
+            "C2PA manifest preview ({} bytes; signature not verified; printable strings only)\n",
+            bytes.len()
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out_chars = out.chars().count();
+    let mut i = 0usize;
+    while i < bytes.len() && out_chars < MAX_C2PA_PREVIEW_CHARS {
+        if !(0x20..=0x7e).contains(&bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (0x20..=0x7e).contains(&bytes[i]) {
+            i += 1;
+        }
+        let raw = String::from_utf8_lossy(&bytes[start..i]);
+        let run = raw.trim();
+        if run.len() < 4 {
+            continue;
+        }
+        // Split very long printable runs (embedded JSON/minified text) so the
+        // raw viewer stays readable and one string cannot dominate the preview.
+        for chunk in run.as_bytes().chunks(400) {
+            let line = String::from_utf8_lossy(chunk).trim().to_string();
+            if line.len() < 4 || !seen.insert(line.clone()) {
+                continue;
+            }
+            let line_chars = line.chars().count();
+            if out_chars + line_chars + 1 > MAX_C2PA_PREVIEW_CHARS {
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+            out_chars += line_chars + 1;
+        }
+    }
+    (out, bytes.len())
+}
+
+fn push_c2pa_block(blocks: &mut Vec<RawBlock>, bytes: &[u8], truncated: bool) {
+    if bytes.is_empty() {
+        return;
+    }
+    let (text, _) = c2pa_preview(bytes, truncated);
+    push_block(
+        blocks,
+        RawBlock {
+            key: "c2pa".into(),
+            format: "c2pa".into(),
+            text,
+        },
+    );
+}
+
+fn jumbf_app11_looks_like_c2pa(payload: &[u8]) -> bool {
+    // JPEG C2PA manifests use JUMBF APP11 segments starting with the "JP"
+    // signature and carrying a "c2pa" box label.
+    payload.starts_with(b"JP") && payload.windows(4).any(|w| w.eq_ignore_ascii_case(b"c2pa"))
+}
+
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    // Basic numeric entities (&#NN; and &#xHH;).
+    if out.contains("&#") {
+        let mut decoded = String::with_capacity(out.len());
+        let chars: Vec<char> = out.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '&' && i + 2 < chars.len() && chars[i + 1] == '#' {
+                let mut j = i + 2;
+                let mut hex = false;
+                if j < chars.len() && (chars[j] == 'x' || chars[j] == 'X') {
+                    hex = true;
+                    j += 1;
+                }
+                let start = j;
+                while j < chars.len() && chars[j] != ';' && j - start < 8 {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ';' && j > start {
+                    let digits: String = chars[start..j].iter().collect();
+                    let code = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).ok();
+                    if let Some(ch) = code.and_then(char::from_u32) {
+                        decoded.push(ch);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            decoded.push(chars[i]);
+            i += 1;
+        }
+        out = decoded;
+    }
+    out
+}
+
+/// Extract one XMP field by local name. Supports element text
+/// (`<xmp:CreatorTool>…</xmp:CreatorTool>`), attributes
+/// (`xmp:CreatorTool="…"`), and arbitrary namespace prefixes.
+fn xmp_local_field(xml: &str, local_name: &str) -> Option<String> {
+    let name_len = local_name.len();
+    let mut search = 0usize;
+    while search + name_len <= xml.len() {
+        let Some(rel) = xml[search..].find(local_name) else {
+            break;
+        };
+        let pos = search + rel;
+        search = pos + name_len;
+        if !xml.is_char_boundary(pos) || !xml.is_char_boundary(pos + name_len) {
+            continue;
+        }
+        let before = xml[..pos].chars().next_back();
+        let after = xml[pos + name_len..].chars().next();
+        let before_ok = matches!(
+            before,
+            Some(':') | Some('<') | Some(' ') | Some('\t') | Some('\n') | Some('\r')
+        );
+        let after_ok = matches!(
+            after,
+            Some('>') | Some('=') | Some(' ') | Some('\t') | Some('\n') | Some('\r') | Some('/')
+        );
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let rest = xml[pos + name_len..].trim_start();
+        let raw_value = if let Some(attr) = rest.strip_prefix('=') {
+            let attr = attr.trim_start();
+            let quote = attr.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                continue;
+            }
+            let inner = &attr[quote.len_utf8()..];
+            inner.split(quote).next()
+        } else if let Some(gt) = rest.strip_prefix('>') {
+            let end = gt.find('<')?;
+            Some(gt[..end].trim())
+        } else {
+            None
+        };
+        if let Some(value) = raw_value {
+            let decoded = decode_xml_entities(value.trim());
+            let decoded = decoded.trim();
+            if !decoded.is_empty() {
+                return Some(truncate_chars(decoded, 1024));
+            }
+        }
+    }
+    None
+}
+
+/// Push the raw XMP packet plus the small generator-relevant fields used by
+/// the generator-origin check. The raw XMP block remains available in the raw
+/// viewer; field extraction scans only a bounded prefix.
+fn push_xmp_blocks(blocks: &mut Vec<RawBlock>, xmp_text: &str, max_block: usize) {
+    let text = truncate_chars(xmp_text, max_block);
+    push_block(
+        blocks,
+        RawBlock {
+            key: "xmp".into(),
+            format: "xml".into(),
+            text,
+        },
+    );
+    let scan = truncate_at_char_boundary(xmp_text, MAX_XMP_FIELD_SCAN);
+    for (local, key) in [
+        ("CreatorTool", "xmp_creator_tool"),
+        ("Software", "xmp_software"),
+        ("Credit", "xmp_credit"),
+        ("DigitalSourceType", "xmp_digital_source_type"),
+    ] {
+        if let Some(value) = xmp_local_field(scan, local) {
+            push_block(
+                blocks,
+                RawBlock {
+                    key: key.into(),
+                    format: "text".into(),
+                    text: value,
+                },
+            );
+        }
+    }
+}
+
 fn decode_text(bytes: &[u8]) -> String {
     // A1111 writes UTF-8 into tEXt even though PNG specifies Latin-1. Prefer
     // valid UTF-8, then fall back to Latin-1.
@@ -309,7 +564,12 @@ fn infer_block_format(key: &str, text: &str) -> &'static str {
     {
         return "json";
     }
-    if key.eq_ignore_ascii_case("xmp") || trimmed.starts_with("<?xpacket") {
+    if key.eq_ignore_ascii_case("xmp")
+        || key.eq_ignore_ascii_case("XML:com.adobe.xmp")
+        || trimmed.starts_with("<?xpacket")
+        || trimmed.starts_with("<x:xmpmeta")
+        || trimmed.starts_with("<rdf:RDF")
+    {
         return "xml";
     }
     "text"
@@ -320,6 +580,9 @@ fn read_jpeg(file: &mut File, max_block: usize) -> Result<InspectedFile, String>
         format: ImageFormat::Jpeg,
         ..Default::default()
     };
+    // C2PA manifests can span multiple APP11 segments; buffer a capped prefix.
+    let mut c2pa_bytes: Vec<u8> = Vec::new();
+    let mut c2pa_truncated = false;
     file.seek(SeekFrom::Start(2)).map_err(|e| e.to_string())?;
     loop {
         let mut b = [0u8; 1];
@@ -393,14 +656,18 @@ fn read_jpeg(file: &mut File, max_block: usize) -> Result<InspectedFile, String>
             }
         } else if m == 0xE1 && payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
             let text = String::from_utf8_lossy(&payload[29..]).to_string();
-            push_block(
-                &mut out.blocks,
-                RawBlock {
-                    key: "xmp".into(),
-                    format: "xml".into(),
-                    text: truncate_chars(&text, max_block),
-                },
-            );
+            push_xmp_blocks(&mut out.blocks, &text, max_block);
+        } else if m == 0xEB && jumbf_app11_looks_like_c2pa(&payload) {
+            let remaining = MAX_C2PA_MANIFEST.saturating_sub(c2pa_bytes.len());
+            if remaining == 0 {
+                c2pa_truncated = true;
+            } else {
+                let take = remaining.min(payload.len());
+                c2pa_bytes.extend_from_slice(&payload[..take]);
+                if take < payload.len() {
+                    c2pa_truncated = true;
+                }
+            }
         } else if m == 0xFE {
             let text = decode_text(&payload);
             let block = RawBlock {
@@ -410,6 +677,9 @@ fn read_jpeg(file: &mut File, max_block: usize) -> Result<InspectedFile, String>
             };
             push_block(&mut out.blocks, block);
         }
+    }
+    if !c2pa_bytes.is_empty() {
+        push_c2pa_block(&mut out.blocks, &c2pa_bytes, c2pa_truncated);
     }
     Ok(out)
 }
@@ -750,6 +1020,16 @@ fn read_webp(file: &mut File, max_block: usize) -> Result<InspectedFile, String>
                 file.seek(SeekFrom::Current((padded - 5) as i64))
                     .map_err(|e| e.to_string())?;
             }
+            b"C2PA" | b"c2pa" => {
+                let read_len = len.min(MAX_C2PA_MANIFEST);
+                let mut d = vec![0u8; read_len];
+                if read_len > 0 {
+                    file.read_exact(&mut d).map_err(|e| e.to_string())?;
+                }
+                file.seek(SeekFrom::Current((padded - read_len) as i64))
+                    .map_err(|e| e.to_string())?;
+                push_c2pa_block(&mut out.blocks, &d, len > read_len);
+            }
             b"EXIF" | b"XMP " if len <= max_block => {
                 let mut d = vec![0u8; len];
                 file.read_exact(&mut d).map_err(|e| e.to_string())?;
@@ -767,14 +1047,7 @@ fn read_webp(file: &mut File, max_block: usize) -> Result<InspectedFile, String>
                     }
                 } else {
                     let text = String::from_utf8_lossy(&d).to_string();
-                    push_block(
-                        &mut out.blocks,
-                        RawBlock {
-                            key: "xmp".into(),
-                            format: "xml".into(),
-                            text: truncate_chars(&text, max_block),
-                        },
-                    );
+                    push_xmp_blocks(&mut out.blocks, &text, max_block);
                 }
             }
             _ => {
