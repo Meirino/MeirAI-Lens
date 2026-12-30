@@ -12,9 +12,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// v2: generator-origin classification (M1-03/M1-04) is stored in the catalog
-/// columns added by schema v3. Bumping this version makes the next scan
+/// columns added by schema v3. v3: improved C2PA vendor matching discovered by
+/// the M1-06 real-library audit (CBOR-glued OpenAI/ChatGPT strings; reject
+/// random `^XAI` certificate bytes). Bumping this version makes the next scan
 /// backfill generator fields for existing rows (metadata only).
-pub const PARSER_VERSION: u32 = 2;
+pub const PARSER_VERSION: u32 = 3;
 
 const MAX_TEXT_BLOCK: usize = 16 * 1024 * 1024;
 const MAX_DECOMPRESSED: usize = 32 * 1024 * 1024;

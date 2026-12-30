@@ -65,6 +65,9 @@ pub struct ImageDetail {
     pub cfg_scale: Option<f64>,
     pub seed: Option<String>,
     pub clip_skip: Option<i64>,
+    pub generator: String,
+    pub generator_confidence: String,
+    pub generator_evidence: String,
     pub extras: Vec<MetaPair>,
 }
 

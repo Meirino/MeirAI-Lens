@@ -35,6 +35,20 @@ pub enum Generator {
 }
 
 impl Generator {
+    /// All normalized origin names, in canonical display order.
+    pub const ALL: &'static [Generator] = &[
+        Generator::OpenAi,
+        Generator::GoogleGemini,
+        Generator::Xai,
+        Generator::ComfyUi,
+        Generator::Automatic1111,
+        Generator::InvokeAi,
+        Generator::NovelAi,
+        Generator::Fooocus,
+        Generator::UnknownAiClaim,
+        Generator::Unknown,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Generator::OpenAi => "openai",
@@ -48,6 +62,16 @@ impl Generator {
             Generator::UnknownAiClaim => "unknown_ai_claim",
             Generator::Unknown => "unknown",
         }
+    }
+
+    /// Parse a canonical generator origin name (case-insensitive, trimmed).
+    /// Used by exact `generator:<value>` filters and diagnostics.
+    pub fn parse(value: &str) -> Option<Generator> {
+        let normalized = value.trim().to_ascii_lowercase();
+        Generator::ALL
+            .iter()
+            .copied()
+            .find(|generator| generator.as_str() == normalized)
     }
 }
 
@@ -259,16 +283,12 @@ pub fn classify_generator(
     // markers become `unknown_ai_claim`. Non-AI C2PA (for example a camera
     // provenance manifest) falls through to unknown.
     if let Some(c2pa) = find_block(blocks, "c2pa") {
-        for (generator, tokens) in CLOUD_ORIGINS {
-            for token in *tokens {
-                if token_match(&c2pa.text, token) {
-                    return GeneratorClassification {
-                        generator: *generator,
-                        confidence: GeneratorConfidence::Heuristic,
-                        evidence: format!("c2pa: {}", matching_line(&c2pa.text, token)),
-                    };
-                }
-            }
+        if let Some((generator, line)) = c2pa_find_cloud_origin(&c2pa.text) {
+            return GeneratorClassification {
+                generator,
+                confidence: GeneratorConfidence::Heuristic,
+                evidence: format!("c2pa: {line}"),
+            };
         }
         if let Some(line) = c2pa_ai_claim_line(&c2pa.text) {
             return GeneratorClassification {
@@ -366,6 +386,37 @@ fn contains_ai_source_type(value: &str) -> bool {
         .contains("trainedalgorithmicmedia")
 }
 
+/// C2PA previews are printable-string scans of CBOR/JUMBF bytes, so a vendor
+/// name is often glued to printable CBOR length bytes (for example
+/// `dnamejOpenAI API` or `dnamegChatGPT...`). Cloud vendor matching therefore
+/// uses case-insensitive substring matching rather than word boundaries.
+///
+/// The 3-letter `xai` token is special-cased: in raw binary certificate bytes
+/// random printable runs like `^XAI` occur, so C2PA only accepts `xAI`
+/// (canonical casing), `x.ai`, or `grok`. Direct structured fields elsewhere
+/// still match `xai` with normal token boundaries.
+fn c2pa_find_cloud_origin(text: &str) -> Option<(Generator, String)> {
+    let hay = text.to_ascii_lowercase();
+    for (generator, tokens) in CLOUD_ORIGINS {
+        if *generator == Generator::Xai {
+            if let Some(line) = text.lines().find(|line| {
+                line.contains("xAI")
+                    || line.to_ascii_lowercase().contains("grok")
+                    || line.to_ascii_lowercase().contains("x.ai")
+            }) {
+                return Some((Generator::Xai, short_value(line, 96)));
+            }
+            continue;
+        }
+        for token in *tokens {
+            if hay.contains(&token.to_ascii_lowercase()) {
+                return Some((*generator, matching_line(text, token)));
+            }
+        }
+    }
+    None
+}
+
 fn c2pa_ai_claim_line(text: &str) -> Option<String> {
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
@@ -373,8 +424,9 @@ fn c2pa_ai_claim_line(text: &str) -> Option<String> {
             return Some(short_value(line, 96));
         }
     }
+    let hay = text.to_ascii_lowercase();
     for brand in UNSUPPORTED_AI_BRANDS {
-        if token_match(text, brand) {
+        if hay.contains(&brand.to_ascii_lowercase()) {
             return Some(short_value(&matching_line(text, brand), 96));
         }
     }

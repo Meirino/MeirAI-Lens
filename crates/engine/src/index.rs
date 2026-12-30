@@ -542,7 +542,8 @@ pub fn get_image_detail(conn: &Connection, id: i64) -> Result<Option<ImageDetail
                     i.size_bytes, i.mtime_ns, i.created_ns, i.indexed_at, i.width, i.height,
                     CASE WHEN f.image_id IS NULL THEN 0 ELSE 1 END, i.missing, i.metadata_state,
                     i.source, i.prompt, i.negative, i.model, i.model_hash, i.vae, i.sampler,
-                    i.scheduler, i.steps, i.cfg_scale, i.seed_text, i.clip_skip, i.extra_json
+                    i.scheduler, i.steps, i.cfg_scale, i.seed_text, i.clip_skip, i.extra_json,
+                    i.generator, i.generator_confidence, i.generator_evidence
              FROM images i
              JOIN roots r ON r.id=i.root_id
              LEFT JOIN favorites f ON f.image_id=i.id
@@ -591,6 +592,9 @@ pub fn get_image_detail(conn: &Connection, id: i64) -> Result<Option<ImageDetail
                     cfg_scale: r.get(25)?,
                     seed: r.get(26)?,
                     clip_skip: r.get(27)?,
+                    generator: r.get(29)?,
+                    generator_confidence: r.get(30)?,
+                    generator_evidence: r.get(31)?,
                     extras,
                 })
             },

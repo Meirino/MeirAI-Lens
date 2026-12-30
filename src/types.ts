@@ -63,6 +63,9 @@ export interface ImageDetail {
   cfgScale: number | null;
   seed: string | null;
   clipSkip: number | null;
+  generator: string;
+  generatorConfidence: string;
+  generatorEvidence: string;
   extras: MetaPair[];
 }
 

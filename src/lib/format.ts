@@ -120,6 +120,29 @@ export function addQueryToken(query: string, token: string): string {
   return tokens.join(" ");
 }
 
+/** Human-readable origin labels for the inspector's generated_with row. */
+const GENERATOR_LABELS: Record<string, string> = {
+  openai: "OpenAI",
+  google_gemini: "Google Gemini / Imagen",
+  xai: "xAI",
+  comfyui: "ComfyUI",
+  automatic1111: "Automatic1111",
+  invokeai: "InvokeAI",
+  novelai: "NovelAI",
+  fooocus: "Fooocus",
+  unknown_ai_claim: "Unknown AI claim",
+  unknown: "Unknown",
+};
+
+export function generatorLabel(value: string): string {
+  return GENERATOR_LABELS[value] ?? value;
+}
+
+export function generatorConfidenceLabel(value: string): string {
+  if (!value) return "None";
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 /** Format raw metadata for the read-only viewer. */
 export function prettyRaw(format: string, text: string): string {
   if (format === "json") {

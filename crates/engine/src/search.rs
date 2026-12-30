@@ -504,21 +504,47 @@ pub fn parse_query(query: &str) -> Result<ParsedQuery, SearchError> {
         };
         match field {
             "prompt" | "negative" | "negative_prompt" | "model" | "model_name" | "sampler"
-            | "scheduler" | "schedule_type" | "source" | "agent" | "generator" | "file"
-            | "filename" | "folder" | "extra" => {
+            | "scheduler" | "schedule_type" | "source" | "agent" | "file" | "filename"
+            | "folder" | "extra" => {
                 let col = match field {
                     "prompt" => TextColumn::Prompt,
                     "negative" | "negative_prompt" => TextColumn::Negative,
                     "model" | "model_name" => TextColumn::Model,
                     "sampler" => TextColumn::Sampler,
                     "scheduler" | "schedule_type" => TextColumn::Scheduler,
-                    "source" | "agent" | "generator" => TextColumn::Source,
+                    "source" | "agent" => TextColumn::Source,
                     "file" | "filename" => TextColumn::Filename,
                     "folder" => TextColumn::Folder,
                     _ => TextColumn::Extra,
                 };
                 let cond = text_condition(Scope::Column(col), rc)?;
                 clauses.push(Clause::Text(cond));
+            }
+            "generator" => {
+                // Exact indexed SQL predicate (M1-05): generators are not part
+                // of FTS5. Unknown names are rejected so typos do not silently
+                // return an empty result set.
+                let raw = rc.value.trim();
+                let Some(generator) = crate::generator::Generator::parse(raw) else {
+                    let choices = crate::generator::Generator::ALL
+                        .iter()
+                        .map(|g| format!("generator:{}", g.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(SearchError::new(format!(
+                        "Unknown generator '{}'. Try one of: {}",
+                        raw, choices
+                    )));
+                };
+                let sql = if rc.negated {
+                    "i.generator != ?"
+                } else {
+                    "i.generator = ?"
+                };
+                clauses.push(Clause::Sql(
+                    sql.to_string(),
+                    vec![Value::Text(generator.as_str().to_string())],
+                ));
             }
             "steps" | "cfg" | "cfg_scale" | "width" | "height" | "seed" => {
                 let col = match field {
@@ -727,6 +753,10 @@ impl KeysetOrder {
 struct CompiledQuery {
     sql_clauses: Vec<String>,
     sql_params: Vec<Value>,
+    /// True when an exact `generator:` predicate is present. The SQL-filter
+    /// planner then uses `INDEXED BY idx_images_generator` so the selective
+    /// generator lookup is not traded away for an ordered browse scan.
+    generator_filter: bool,
     /// Present when at least one positive text condition exists:
     /// `(positive_expr)` or `(positive_expr) NOT (negative_expr)`.
     required_fts: Option<String>,
@@ -752,6 +782,7 @@ fn compile_query(parsed: &ParsedQuery, sort: SortKey) -> CompiledQuery {
     let mut negatives: Vec<TextCondition> = Vec::new();
     let mut sql_clauses: Vec<String> = Vec::new();
     let mut sql_params: Vec<Value> = Vec::new();
+    let mut generator_filter = false;
     for clause in &parsed.clauses {
         match clause {
             Clause::Text(c) => {
@@ -762,6 +793,9 @@ fn compile_query(parsed: &ParsedQuery, sort: SortKey) -> CompiledQuery {
                 }
             }
             Clause::Sql(sql, params) => {
+                if sql.starts_with("i.generator ") {
+                    generator_filter = true;
+                }
                 sql_clauses.push(sql.clone());
                 sql_params.extend(params.iter().cloned());
             }
@@ -798,11 +832,21 @@ fn compile_query(parsed: &ParsedQuery, sort: SortKey) -> CompiledQuery {
     CompiledQuery {
         sql_clauses,
         sql_params,
+        generator_filter,
         required_fts,
         exclude_only_fts,
         pure_browse,
         order_sql,
         keyset_order,
+    }
+}
+
+/// `images` alias with an index hint for selective `generator:` filters.
+fn sql_filter_from(compiled: &CompiledQuery) -> &'static str {
+    if compiled.generator_filter {
+        "images i INDEXED BY idx_images_generator"
+    } else {
+        "images i"
     }
 }
 
@@ -876,10 +920,11 @@ fn build_sql_page(
     let offset = push_keyset_cursor(compiled, cursor, &mut where_sql, &mut params)?;
     let mut sql = format!(
         "SELECT {CARD_COLUMNS}
-         FROM images i
+         FROM {}
          LEFT JOIN favorites f ON f.image_id = i.id
          WHERE {}
          ORDER BY {} LIMIT ?",
+        sql_filter_from(compiled),
         where_sql.join(" AND "),
         compiled.order_sql
     );
@@ -1020,8 +1065,9 @@ fn compute_count(conn: &Connection, compiled: &CompiledQuery) -> Result<(u64, bo
         (
             format!(
                 "SELECT COUNT(*) FROM (
-                    SELECT 1 FROM images i WHERE {} LIMIT {}
+                    SELECT 1 FROM {} WHERE {} LIMIT {}
                 )",
+                sql_filter_from(compiled),
                 where_sql.join(" AND "),
                 cap + 1
             ),
@@ -1343,6 +1389,111 @@ mod tests {
         assert_eq!(run("red -night*").total, 1);
         assert_eq!(run("is:notfavorite").total, 2);
         assert_eq!(run("after:1970-01-01 before:2100-01-01").total, 3);
+    }
+
+    #[test]
+    fn generator_filter_is_exact_sql_and_uses_generator_index() {
+        let (_dir, conn, root) = setup();
+        let rows = [
+            ("a.png", "red fox", "openai"),
+            ("b.png", "green hills", "google_gemini"),
+            ("c.png", "blue whale", "xai"),
+            ("d.png", "red dragon", "comfyui"),
+            ("e.png", "red panda", "automatic1111"),
+            ("f.png", "red apple", "unknown"),
+        ];
+        for (i, (name, prompt, generator)) in rows.iter().enumerate() {
+            let id = insert(
+                &conn,
+                root,
+                name,
+                10 + i as i64,
+                prompt,
+                "",
+                "model",
+                "sampler",
+                20,
+                i as i64,
+                512,
+            );
+            conn.execute(
+                "UPDATE images SET generator=?1 WHERE id=?2",
+                params![generator, id],
+            )
+            .unwrap();
+        }
+        let run = |q: &str| {
+            search_images(
+                &conn,
+                &SearchRequest {
+                    query: q.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        for (q, expected) in [
+            ("generator:openai", "a.png"),
+            ("generator:google_gemini", "b.png"),
+            ("generator:xai", "c.png"),
+            ("generator:comfyui", "d.png"),
+            ("generator:automatic1111", "e.png"),
+            ("generator:unknown_ai_claim", ""),
+            ("generator:unknown", "f.png"),
+        ] {
+            let r = run(q);
+            let names: Vec<&str> = r.items.iter().map(|c| c.filename.as_str()).collect();
+            if expected.is_empty() {
+                assert!(names.is_empty(), "{q} should have no matches: {names:?}");
+            } else {
+                assert_eq!(names, vec![expected], "{q}");
+            }
+        }
+        // Case-insensitive canonical names and quoted values.
+        assert_eq!(run("generator:OpenAI").items[0].filename, "a.png");
+        assert_eq!(
+            run("generator:\"Google_Gemini\"").items[0].filename,
+            "b.png"
+        );
+        // Combines with text and other SQL predicates; excludes work too.
+        assert_eq!(run("red generator:comfyui").total, 1);
+        assert_eq!(run("generator:comfyui red").total, 1);
+        assert_eq!(run("red -generator:openai").total, 3);
+        // Generator is not in FTS: free-text search must not match it.
+        assert_eq!(run("openai").total, 0);
+        // Invalid values are rejected instead of silently matching nothing.
+        let err = search_images(
+            &conn,
+            &SearchRequest {
+                query: "generator:midjourney".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Unknown generator"), "{}", err.message);
+        assert!(parse_query("generator:").is_err());
+
+        // The SQL-filter planner must use idx_images_generator for the exact
+        // predicate (M1-05 acceptance).
+        let parsed = parse_query("generator:google_gemini").unwrap();
+        let compiled = compile_query(&parsed, SortKey::Newest);
+        assert_eq!(choose_page_mode(&compiled), PageMode::Sql);
+        let page = build_sql_page(&compiled, None, 120).unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", page.sql))
+            .unwrap();
+        let plans: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(page.params.iter()), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plans.iter().any(|p| p.contains("idx_images_generator")),
+            "generator query plan did not use idx_images_generator: {plans:?}\nSQL: {}",
+            page.sql
+        );
     }
 
     #[test]

@@ -17,6 +17,8 @@ import type { ImageCard, ImageDetail, RawBlock } from "../types";
 import {
   formatBytes,
   fullDate,
+  generatorConfidenceLabel,
+  generatorLabel,
   isoDate,
   prettyRaw,
   quoteValue,
@@ -484,6 +486,20 @@ export function DetailOverlay({
                     onActivate={() => onFilter(`source:${quoteValue(detail.source!)}`)}
                     onCopy={() => copyField("source", detail.source)}
                     copied={copied === "source"}
+                  />
+                )}
+                {detail.generator && (
+                  <MetaRow
+                    label="generated_with"
+                    display={`${generatorLabel(detail.generator)} · ${generatorConfidenceLabel(
+                      detail.generatorConfidence,
+                    )}`}
+                    title={`Confidence: ${detail.generatorConfidence} · Evidence: ${
+                      detail.generatorEvidence || "none"
+                    }`}
+                    onCopy={() => copyField("generator", detail.generator)}
+                    copied={copied === "generator"}
+                    clampable={false}
                   />
                 )}
                 {detail.sampler && (

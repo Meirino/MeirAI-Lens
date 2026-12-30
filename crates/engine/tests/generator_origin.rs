@@ -290,6 +290,49 @@ fn local_tools_from_structured_fields() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn c2pa_cbor_glued_vendor_strings_and_random_certificate_bytes() {
+    // Real ChatGPT PNG C2PA preview lines: CBOR length bytes are printable and
+    // glue themselves to vendor names (OpenAI API, ChatGPT...), so C2PA vendor
+    // matching must not require word boundaries.
+    let blocks = vec![c2pa_block(&[
+        "c2pa.actions.v2",
+        "factionlc2pa.createdmsoftwareAgent",
+        "dnamefGPT-4o",
+        "qdigitalSourceTypexFhttp://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+        "factionnc2pa.convertedmsoftwareAgent",
+        "dnamejOpenAI API",
+        "dnamegChatGPToorg.cai.c2pa_rsf0.48.2",
+        "OpenAI1",
+        "ChatGPT1$0\"",
+        "Truepic Lens CLI in ChatGPT0Y0",
+    ])];
+    let got = classify_generator(&ExtractedMetadata::default(), &blocks);
+    assert_eq!(got.generator, Generator::OpenAi, "{got:?}");
+    assert_eq!(got.confidence, GeneratorConfidence::Heuristic);
+    assert!(got.evidence.contains("OpenAI API"), "{got:?}");
+
+    // Microsoft Bing Image Creator C2PA: the preview contains random
+    // certificate bytes `^XAI` which must not be mistaken for xAI; the
+    // explicit unsupported AI brand should yield unknown_ai_claim instead.
+    let blocks = vec![c2pa_block(&[
+        "factionlc2pa.createdmsoftwareAgentrBing Image Creatordwhent2023-10-19T15:03:51ZkdescriptionrAI Generated Image",
+        "Microsoft Responsible AI/1.0tclaim_generator_info",
+        "Microsoft SCD Claimants RSA CA0",
+        "^XAI",
+    ])];
+    let got = classify_generator(&ExtractedMetadata::default(), &blocks);
+    assert_eq!(got.generator, Generator::UnknownAiClaim, "{got:?}");
+    assert_eq!(got.confidence, GeneratorConfidence::Heuristic);
+    assert!(got.evidence.contains("Bing Image Creator"), "{got:?}");
+
+    // Without any AI claim marker, random `^XAI` bytes are not enough.
+    let blocks = vec![c2pa_block(&["Leica Camera AG", "c2pa.created", "^XAI"])];
+    let got = classify_generator(&ExtractedMetadata::default(), &blocks);
+    assert_eq!(got.generator, Generator::Unknown, "{got:?}");
+    assert_eq!(got.confidence, GeneratorConfidence::None);
+}
+
+#[test]
 fn unknown_ai_claims_are_heuristic() {
     let blocks = vec![c2pa_block(&[
         "c2pa.claim_generator",
@@ -565,4 +608,14 @@ fn normalized_origin_names_match_spec() {
     assert_eq!(GeneratorConfidence::Strong.as_str(), "strong");
     assert_eq!(GeneratorConfidence::Heuristic.as_str(), "heuristic");
     assert_eq!(GeneratorConfidence::None.as_str(), "none");
+    for generator in Generator::ALL {
+        assert_eq!(Generator::parse(generator.as_str()), Some(*generator));
+    }
+    assert_eq!(Generator::parse("OPENAI"), Some(Generator::OpenAi));
+    assert_eq!(
+        Generator::parse(" google_gemini "),
+        Some(Generator::GoogleGemini)
+    );
+    assert_eq!(Generator::parse("midjourney"), None);
+    assert_eq!(Generator::parse(""), None);
 }

@@ -5,7 +5,7 @@ use meirai_lens_engine::db::{
     add_root, favorite_count, list_saved_filters, load_settings, open_catalog, save_filter,
     set_favorite, store_setting, SCHEMA_VERSION,
 };
-use meirai_lens_engine::index::scan_root;
+use meirai_lens_engine::index::{get_image_detail, scan_root};
 use meirai_lens_engine::metadata::PARSER_VERSION;
 use meirai_lens_engine::model::{SearchRequest, SortKey, PREVIEW_SPEC, THUMB_SPEC};
 use meirai_lens_engine::search::search_images;
@@ -550,9 +550,9 @@ fn parser_version_backfill_updates_generator_preserves_user_data_and_thumbnail_k
     assert_eq!(before_ids, vec![11, 22, 33]);
 
     // Run the normal scan. Because the legacy rows have parser_version=1 while
-    // PARSER_VERSION is now 2 (and size/mtime match), only the parser-version
+    // PARSER_VERSION is now 3 (and size/mtime match), only the parser-version
     // mismatch triggers the metadata-only backfill.
-    assert_eq!(PARSER_VERSION, 2);
+    assert_eq!(PARSER_VERSION, 3);
     let out = scan_root(&mut conn, 1, &root.to_string_lossy(), |_| {}).unwrap();
     assert_eq!(out.files_seen, 3);
     assert_eq!(out.indexed, 3, "all legacy rows are backfilled");
@@ -595,6 +595,20 @@ fn parser_version_backfill_updates_generator_preserves_user_data_and_thumbnail_k
         ("unknown", "none", "no generator metadata")
     );
     assert!(rows.iter().all(|r| r.4 == PARSER_VERSION as i64));
+
+    // The inspector detail payload exposes generator/confidence/evidence.
+    let fox_detail = get_image_detail(&conn, 11).unwrap().unwrap();
+    assert_eq!(fox_detail.generator, "automatic1111");
+    assert_eq!(fox_detail.generator_confidence, "strong");
+    assert_eq!(fox_detail.generator_evidence, "source=automatic1111");
+    let openai_detail = get_image_detail(&conn, 22).unwrap().unwrap();
+    assert_eq!(openai_detail.generator, "openai");
+    assert_eq!(openai_detail.generator_confidence, "heuristic");
+    assert_eq!(openai_detail.generator_evidence, "c2pa: OpenAI GPT-4o");
+    let plain_detail = get_image_detail(&conn, 33).unwrap().unwrap();
+    assert_eq!(plain_detail.generator, "unknown");
+    assert_eq!(plain_detail.generator_confidence, "none");
+    assert_eq!(plain_detail.generator_evidence, "no generator metadata");
 
     // IDs, favorites, saved filters and settings all survived the backfill.
     assert_eq!(favorite_count(&conn).unwrap(), 3);
@@ -642,6 +656,36 @@ fn parser_version_backfill_updates_generator_preserves_user_data_and_thumbnail_k
     .unwrap();
     assert_eq!(fox_hits.total, 1);
     assert_eq!(fox_hits.items[0].id, 11);
+    let openai_hits = search_images(
+        &conn,
+        &SearchRequest {
+            query: "generator:openai".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(openai_hits.total, 1);
+    assert_eq!(openai_hits.items[0].id, 22);
+    let local_hits = search_images(
+        &conn,
+        &SearchRequest {
+            query: "generator:automatic1111".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(local_hits.total, 1);
+    assert_eq!(local_hits.items[0].id, 11);
+    let unknown_hits = search_images(
+        &conn,
+        &SearchRequest {
+            query: "generator:unknown".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(unknown_hits.total, 1);
+    assert_eq!(unknown_hits.items[0].id, 33);
 
     // Thumbnail cache keys (id, size, mtime, spec) and file contents are
     // untouched; the backfill reads/writes metadata only.
@@ -673,7 +717,7 @@ fn parser_version_backfill_updates_generator_preserves_user_data_and_thumbnail_k
         "backfill must not add/remove thumbnail cache files"
     );
 
-    // A second scan is a no-op (rows unchanged, parser_version=2).
+    // A second scan is a no-op (rows unchanged, parser_version=3).
     let out2 = scan_root(&mut conn, 1, &root.to_string_lossy(), |_| {}).unwrap();
     assert_eq!(out2.indexed, 0);
     assert_eq!(out2.unchanged, 3);

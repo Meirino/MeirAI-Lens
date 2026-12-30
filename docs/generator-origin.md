@@ -43,6 +43,7 @@ Inputs are checked top to bottom; the first match wins. A lower rule can never o
 - OpenAI: `openai`, `open ai`, `chatgpt`, `dall-e`, `dall·e`, `dalle`, `gpt-image`, `gpt-4o`, `gpt-4.1`, `gpt-5`.
 - Google Gemini/Imagen: `google gemini`, `gemini`, `google imagen`, `imagen`, `google ai studio`, `google deepmind`, `deepmind`, `vertex ai`, `nano banana`. Bare `google` is intentionally **not** matched (a Google Pixel camera C2PA manifest is not Gemini).
 - xAI: `xai`, `x.ai`, `grok`.
+- **C2PA preview nuance:** because the preview is printable strings from CBOR/JUMBF bytes, vendor names are often glued to printable length bytes (for example `dnamejOpenAI API`, `dnamegChatGPT...`). Cloud vendor matching inside C2PA therefore uses case-insensitive substring matching, except `xai` which only accepts canonical `xAI`, `x.ai`, or `grok` so random certificate bytes such as `^XAI` are not misclassified. Unsupported AI brands (for example `Bing Image Creator`) are also matched as substrings inside the heuristic C2PA rule.
 - Local tools: `comfyui`/`comfy ui`; `automatic1111`/`a1111`/`sd-webui`/`stable-diffusion-webui`/`stable diffusion webui`/`sd.next`/`forge webui`; `invokeai`; `novelai`; `fooocus`.
 
 ## What is intentionally ignored (false-positive guard)
@@ -62,7 +63,7 @@ Consequences:
 
 ## Tests
 
-`crates/engine/tests/generator_origin.rs` covers (10 tests):
+`crates/engine/tests/generator_origin.rs` covers (11 tests):
 
 - OpenAI (C2PA, XMP CreatorTool, EXIF Software, JSON generator);
 - Google Gemini/Imagen (C2PA, CreatorTool, Software/Nano Banana, and the bare-Google camera negative);
@@ -72,6 +73,7 @@ Consequences:
 - `unknown` (empty metadata and a non-AI camera C2PA manifest);
 - precedence (local source and XMP beat C2PA; extras beat C2PA; C2PA vendor beats bare DigitalSourceType; non-AI C2PA falls through to DigitalSourceType);
 - negative false positives with vendor names in prompts/negative prompts/descriptions/comment/JSON prompt/parameters;
+- real-world C2PA preview shapes (CBOR-glued `OpenAI API`/`ChatGPT` strings, Microsoft `Bing Image Creator` claim, and a random `^XAI` certificate negative);
 - exact normalized value names for all origins and confidence levels.
 
 Run locally:
@@ -93,7 +95,9 @@ cargo test --workspace
   normal schema batch creates the index. Rows, IDs, FTS5 prefix definition
   (`prefix='2 3'`), triggers, favorites, saved filters and settings are untouched.
   v1→v3 additionally rebuilds FTS as before.
-- **Backfill** is driven by `PARSER_VERSION` (now `2`): on the next scan, rows
+- **Backfill** is driven by `PARSER_VERSION` (now `3`; v2 introduced generator
+  classification and v3 applies the C2PA vendor-matching fix from the M1-06
+  real-library audit): on the next scan, rows
   with an older parser version are re-indexed from file headers, and the
   classifier result is written to the three generator columns. Only metadata is
   re-read — thumbnail/preview cache keys depend on `(id, size, mtime, spec)` and
@@ -106,3 +110,30 @@ catalogs (old table without generator columns, FTS prefix index and triggers,
 favorites, saved filters, settings, thumbnail/preview cache files) and verifies
 migration, FTS integrity/prefix search, backfill values, preserved IDs/user
 data, and untouched cache keys and bytes.
+
+## Search and inspector (M1-05)
+
+- `generator:<value>` is parsed as an exact indexed SQL predicate
+  (`i.generator = ?`, or `i.generator != ?` when negated), **not** as FTS text.
+  Values are the canonical origin names above (case-insensitive; an unknown
+  value returns a helpful search error). Generator fields are still not part
+  of FTS5 or card captions.
+- When a `generator:` predicate is present, the SQL planner uses
+  `INDEXED BY idx_images_generator`; `EXPLAIN QUERY PLAN` shows
+  `SEARCH i USING INDEX idx_images_generator (generator=?)` followed by a
+  temporary sort for the requested order. This keeps selective origin filters
+  from falling back to an ordered browse-index scan.
+- `get_image_detail` / `ImageDetail` now expose `generator`,
+  `generatorConfidence` and `generatorEvidence` (serialized camelCase to the
+  UI).
+- The inspector (`src/components/DetailOverlay.tsx`) shows a localized
+  `generated_with` metadata row with a human-readable origin and confidence
+  (for example `OpenAI · Heuristic`); its tooltip contains the confidence and
+  short evidence string, and copy copies the canonical origin name. The raw
+  metadata viewer is unchanged.
+- Tests: `search.rs` unit test covers `generator:openai`,
+  `generator:google_gemini`, `generator:xai`, `generator:comfyui`, local tools,
+  unknown origins, negation, combination with text, rejection of invalid
+  values, non-FTS behavior, and the `EXPLAIN QUERY PLAN` index assertion.
+  `schema_v3_migration.rs` verifies inspector detail fields and generator
+  search on a real backfilled catalog.
