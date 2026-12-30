@@ -1,0 +1,39 @@
+# Rust / Cargo build artifacts
+/target/
+**/target/
+*.pdb
+
+# Node / frontend build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Tauri generated files and mobile icon sets (desktop icons are tracked)
+src-tauri/gen/
+src-tauri/icons/android/
+src-tauri/icons/ios/
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local benchmark catalogs, caches, logs, and ad-hoc screenshots
+# (artifacts may contain paths/metadata from private image collections)
+/bench-out/
+/bench-smoke/
+/shots/
+*.log
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

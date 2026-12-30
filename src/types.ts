@@ -1,0 +1,121 @@
+export type SortKey = "newest" | "oldest" | "relevance";
+
+export interface ImageCard {
+  id: number;
+  filename: string;
+  folder: string;
+  width: number | null;
+  height: number | null;
+  favorite: boolean;
+  source: string | null;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export interface SearchResponse {
+  items: ImageCard[];
+  nextCursor: string | null;
+  /** Exact for a plain browse; a lower bound (capped) for filtered/text searches. */
+  total: number;
+  totalCapped: boolean;
+  tookMs: number;
+}
+
+export interface SearchRequest {
+  query: string;
+  sort: SortKey;
+  cursor: string | null;
+  limit: number;
+}
+
+export interface MetaPair {
+  key: string;
+  value: string;
+}
+
+export interface ImageDetail {
+  id: number;
+  rootId: number;
+  rootPath: string;
+  relPath: string;
+  absPath: string;
+  filename: string;
+  folder: string;
+  format: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  createdMs: number | null;
+  indexedMs: number;
+  width: number | null;
+  height: number | null;
+  favorite: boolean;
+  missing: boolean;
+  metadataState: "ok" | "none" | "error" | string;
+  source: string | null;
+  prompt: string | null;
+  negativePrompt: string | null;
+  model: string | null;
+  modelHash: string | null;
+  vae: string | null;
+  sampler: string | null;
+  scheduler: string | null;
+  steps: number | null;
+  cfgScale: number | null;
+  seed: string | null;
+  clipSkip: number | null;
+  extras: MetaPair[];
+}
+
+export interface RawBlock {
+  key: string;
+  format: "json" | "xml" | "text" | string;
+  text: string;
+}
+
+export interface RawMetadataResponse {
+  blocks: RawBlock[];
+  error: string | null;
+}
+
+export interface RootInfo {
+  id: number;
+  path: string;
+  online: boolean;
+  imageCount: number;
+  indexedCount: number;
+}
+
+export interface ScanStatus {
+  running: boolean;
+  phase: string;
+  rootsTotal: number;
+  filesSeen: number;
+  filesTotal: number;
+  indexed: number;
+  unchanged: number;
+  errors: number;
+  thumbsDone: number;
+  thumbsTotal: number;
+  message: string;
+}
+
+export interface LibraryStatus {
+  roots: RootInfo[];
+  scan: ScanStatus;
+  totalImages: number;
+  favoriteCount: number;
+  parserVersion: number;
+  dbPath: string;
+  cacheDir: string;
+}
+
+export interface SavedFilter {
+  id: number;
+  name: string;
+  query: string;
+  sort: SortKey;
+  position: number;
+}
+
+export type CardDensity = "small" | "medium" | "large";
+export type ViewMode = "all" | "favorites";

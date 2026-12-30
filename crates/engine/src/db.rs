@@ -1,0 +1,342 @@
+//! SQLite catalog: schema, roots, light-weight metadata helpers.
+//!
+//! Connections are cheap; the Tauri layer opens short-lived readers while the
+//! indexer owns the single writer. WAL keeps browsing responsive during scans.
+
+use crate::model::{AppSettings, RootInfo, SavedFilter, SortKey};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+pub const SCHEMA_VERSION: i64 = 2;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS roots (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    online INTEGER NOT NULL DEFAULT 1,
+    last_scan_at INTEGER,
+    last_scan_ok INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS images (
+    id INTEGER PRIMARY KEY,
+    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    format TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    created_ns INTEGER,
+    width INTEGER,
+    height INTEGER,
+    source TEXT,
+    metadata_state TEXT NOT NULL,
+    parser_version INTEGER NOT NULL,
+    indexed_at INTEGER NOT NULL,
+    missing INTEGER NOT NULL DEFAULT 0,
+    raw_blocks TEXT,
+    prompt TEXT,
+    negative TEXT,
+    model TEXT,
+    model_hash TEXT,
+    vae TEXT,
+    sampler TEXT,
+    scheduler TEXT,
+    steps INTEGER,
+    cfg_scale REAL,
+    seed_text TEXT,
+    seed_num INTEGER,
+    clip_skip INTEGER,
+    extra TEXT,
+    extra_json TEXT,
+    UNIQUE(root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_images_browse_new ON images(missing, mtime_ns DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_images_browse_old ON images(missing, mtime_ns ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_images_root ON images(root_id);
+CREATE INDEX IF NOT EXISTS idx_images_steps ON images(steps) WHERE missing = 0;
+CREATE INDEX IF NOT EXISTS idx_images_seed ON images(seed_num) WHERE missing = 0;
+CREATE INDEX IF NOT EXISTS idx_images_width ON images(width) WHERE missing = 0;
+CREATE INDEX IF NOT EXISTS idx_images_height ON images(height) WHERE missing = 0;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
+    prompt,
+    negative,
+    model,
+    sampler,
+    scheduler,
+    source,
+    filename,
+    folder,
+    extra,
+    content='images',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2',
+    prefix='2 3'
+);
+
+CREATE TRIGGER IF NOT EXISTS images_ai AFTER INSERT ON images BEGIN
+    INSERT INTO images_fts(rowid, prompt, negative, model, sampler, scheduler, source, filename, folder, extra)
+    VALUES (new.id, coalesce(new.prompt,''), coalesce(new.negative,''), coalesce(new.model,''), coalesce(new.sampler,''), coalesce(new.scheduler,''), coalesce(new.source,''), new.filename, new.folder, coalesce(new.extra,''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS images_ad AFTER DELETE ON images BEGIN
+    INSERT INTO images_fts(images_fts, rowid, prompt, negative, model, sampler, scheduler, source, filename, folder, extra)
+    VALUES ('delete', old.id, coalesce(old.prompt,''), coalesce(old.negative,''), coalesce(old.model,''), coalesce(old.sampler,''), coalesce(old.scheduler,''), coalesce(old.source,''), old.filename, old.folder, coalesce(old.extra,''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS images_au AFTER UPDATE OF prompt, negative, model, sampler, scheduler, source, filename, folder, extra ON images BEGIN
+    INSERT INTO images_fts(images_fts, rowid, prompt, negative, model, sampler, scheduler, source, filename, folder, extra)
+    VALUES ('delete', old.id, coalesce(old.prompt,''), coalesce(old.negative,''), coalesce(old.model,''), coalesce(old.sampler,''), coalesce(old.scheduler,''), coalesce(old.source,''), old.filename, old.folder, coalesce(old.extra,''));
+    INSERT INTO images_fts(rowid, prompt, negative, model, sampler, scheduler, source, filename, folder, extra)
+    VALUES (new.id, coalesce(new.prompt,''), coalesce(new.negative,''), coalesce(new.model,''), coalesce(new.sampler,''), coalesce(new.scheduler,''), coalesce(new.source,''), new.filename, new.folder, coalesce(new.extra,''));
+END;
+
+CREATE TABLE IF NOT EXISTS favorites (
+    image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    favorited_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS saved_filters (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    query TEXT NOT NULL,
+    sort TEXT NOT NULL DEFAULT 'newest',
+    position INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+pub fn open_catalog(path: &Path) -> rusqlite::Result<Connection> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // Schema v2 added FTS5 prefix indexes (`prefix='2 3'`) for fast
+    // prefix-as-you-type matching. Older catalogs are migrated in place by
+    // rebuilding the FTS index; image rows and user data are untouched.
+    let needs_fts_rebuild = version > 0 && version < 2;
+    if needs_fts_rebuild {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS images_ai;
+             DROP TRIGGER IF EXISTS images_ad;
+             DROP TRIGGER IF EXISTS images_au;
+             DROP TABLE IF EXISTS images_fts;",
+        )?;
+    }
+    conn.execute_batch(SCHEMA)?;
+    if needs_fts_rebuild {
+        conn.execute_batch("INSERT INTO images_fts(images_fts) VALUES('rebuild');")?;
+    }
+    if version < SCHEMA_VERSION {
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(conn)
+}
+
+/// Open a strictly read-only reader for a catalog that has already been
+/// initialized by [`open_catalog`].
+pub fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.execute_batch("PRAGMA cache_size=-65536; PRAGMA mmap_size=134217728;")?;
+    Ok(conn)
+}
+
+pub fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-131072;
+         PRAGMA mmap_size=268435456;
+         PRAGMA foreign_keys=ON;",
+    )?;
+    Ok(())
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn add_root(conn: &Connection, path: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "INSERT INTO roots(path) VALUES (?1) ON CONFLICT(path) DO UPDATE SET enabled=1 RETURNING id",
+        params![path],
+        |r| r.get(0),
+    )
+}
+
+pub fn list_roots(conn: &Connection) -> rusqlite::Result<Vec<RootInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.path, r.online,
+                (SELECT COUNT(*) FROM images i WHERE i.root_id=r.id AND i.missing=0),
+                (SELECT COUNT(*) FROM images i WHERE i.root_id=r.id AND i.missing=0 AND i.metadata_state='ok')
+         FROM roots r WHERE r.enabled=1 ORDER BY r.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(RootInfo {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            online: r.get::<_, i64>(2)? != 0,
+            image_count: r.get(3)?,
+            indexed_count: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn remove_root(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM roots WHERE id=?1", params![id])?;
+    Ok(())
+}
+
+pub fn set_root_online(conn: &Connection, id: i64, online: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE roots SET online=?1 WHERE id=?2",
+        params![if online { 1 } else { 0 }, id],
+    )?;
+    Ok(())
+}
+
+pub fn total_images(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COUNT(*) FROM images WHERE missing=0", [], |r| {
+        r.get(0)
+    })
+}
+
+pub fn favorite_count(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM favorites f JOIN images i ON i.id=f.image_id WHERE i.missing=0",
+        [],
+        |r| r.get(0),
+    )
+}
+
+pub fn set_favorite(conn: &Connection, image_id: i64, favorite: bool) -> rusqlite::Result<bool> {
+    if favorite {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM images WHERE id=?1",
+                params![image_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO favorites(image_id, favorited_at) VALUES (?1, ?2) ON CONFLICT(image_id) DO NOTHING",
+            params![image_id, now_ms()],
+        )?;
+    } else {
+        conn.execute("DELETE FROM favorites WHERE image_id=?1", params![image_id])?;
+    }
+    Ok(true)
+}
+
+pub fn list_saved_filters(conn: &Connection) -> rusqlite::Result<Vec<SavedFilter>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, query, sort, position FROM saved_filters ORDER BY position, id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let sort: String = r.get(3)?;
+        Ok(SavedFilter {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            query: r.get(2)?,
+            sort: match sort.as_str() {
+                "oldest" => SortKey::Oldest,
+                "relevance" => SortKey::Relevance,
+                _ => SortKey::Newest,
+            },
+            position: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn save_filter(
+    conn: &Connection,
+    name: &str,
+    query: &str,
+    sort: SortKey,
+) -> rusqlite::Result<i64> {
+    let next: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM saved_filters",
+        [],
+        |r| r.get(0),
+    )?;
+    let sort_str = match sort {
+        SortKey::Newest => "newest",
+        SortKey::Oldest => "oldest",
+        SortKey::Relevance => "relevance",
+    };
+    conn.execute(
+        "INSERT INTO saved_filters(name, query, sort, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![name, query, sort_str, next, now_ms()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn delete_saved_filter(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM saved_filters WHERE id=?1", params![id])?;
+    Ok(())
+}
+
+pub fn load_settings(conn: &Connection) -> AppSettings {
+    let mut settings = AppSettings {
+        sidebar_expanded: true,
+        card_density: "medium".into(),
+        card_captions: Vec::new(),
+        language: "en".into(),
+    };
+    if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (key, value) in rows.flatten() {
+                match key.as_str() {
+                    "sidebar_expanded" => {
+                        settings.sidebar_expanded = value == "true" || value == "1"
+                    }
+                    "card_density" => settings.card_density = value,
+                    "card_captions" => {
+                        settings.card_captions = value
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect()
+                    }
+                    "language" => settings.language = value,
+                    _ => {}
+                }
+            }
+        }
+    }
+    settings
+}
+
+pub fn store_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
