@@ -67,9 +67,29 @@ executed by `ThumbService` in `crates/engine/src/thumbs.rs`.
    remaining low-priority queue and deduplicates it.
 7. `ensure_thumbnail` cache hits return immediately without enqueueing.
 
+## Cache budget and orphan cleanup (M1-13)
+
+- `ThumbService` enforces a byte budget (`DEFAULT_CACHE_BUDGET_BYTES` = 2 GiB;
+  `MEIRAI_LENS_CACHE_BUDGET_MB` env / `with_cache_budget` / setter). The default
+  comfortably holds the full ~1 GB 22.5k-image thumbnail cache.
+- Recency is tracked persistently by cache-file mtime: visible cache hits
+  touch mtime, new renders have fresh mtime, and background enqueues leave it
+  unchanged. `prune_cache(valid_paths)` removes orphan `.jpg` files first, then
+  only when over budget removes LRU files oldest-first down to
+  `CACHE_PRUNE_TARGET_PERCENT` (90%) of the budget.
+- Queued/in-flight destinations and image IDs currently in the gallery
+  viewport (`set_visible_ids` via Tauri `set_visible_images`) are protected.
+  Tauri runs `prune_cache_with_catalog` after queue/scan work with current
+  catalog fingerprints as the valid set. `meirai-lens-bench prune-cache`
+  measures prune passes on real caches.
+- Tests: `crates/engine/tests/cache_budget.rs` (default sizing, over-budget LRU
+  to target, visible protection, regeneration on demand, hysteresis, orphan
+  cleanup) and a `thumbs.rs` unit test for in-flight + visible protection.
+
 Run locally:
 
 ```powershell
 cargo test -p meirai-lens-engine --test thumb_queue
+cargo test -p meirai-lens-engine --test cache_budget
 cargo test --workspace
 ```

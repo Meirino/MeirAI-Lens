@@ -19,6 +19,7 @@ serde_json = "1"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 fast_image_resize = { version = "6", features = ["image"] }
+notify = "8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }

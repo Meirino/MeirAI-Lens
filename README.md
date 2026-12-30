@@ -73,6 +73,8 @@ Useful environment variables for development and testing:
 | `MEIRAI_LENS_NO_AUTOSCAN=1` | Skip the automatic startup rescan (useful for seeded test data). |
 | `MEIRAI_LENS_THUMB_WORKERS` | Override the thumbnail worker count (default 12, chosen by the Phase 0 sweep). |
 | `MEIRAI_LENS_SCAN_WORKERS` | Override the bounded metadata-scan I/O worker count (default 2; see benchmarks/history.csv for the 2/4/6/8-worker sweep). |
+| `MEIRAI_LENS_CACHE_BUDGET_MB` | Thumbnail/preview cache budget in MiB (default 2048 = 2 GiB; LRU prune aims for 90% after an over-budget pass). |
+| `MEIRAI_LENS_WATCH_DEBOUNCE_MS` | Filesystem watcher quiet window in ms (default 700; 50–60000 accepted). |
 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` | Enable CDP for the automated UI smoke tests. |
 
 The catalog and thumbnail cache are stored outside image folders. Nothing inside a selected root is ever opened for writing.
@@ -104,7 +106,7 @@ See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evi
 | `npx.cmd tauri build --no-bundle` | Build the release executable at `target\release\meirai-lens.exe`. |
 | `npx.cmd tauri build` | Build the release executable and Windows installers (NSIS/MSI). |
 | `npx.cmd tauri build --debug --no-bundle` | Build the debug executable at `target\debug\meirai-lens.exe`. |
-| `cargo test --workspace` | 57 tests: 20 engine unit (including generator search/filter/index-plan tests), 2 adapter-fixture, 2 catalog/FTS-migration, 7 generator-metadata container fixtures, 11 generator-origin classifier tests, 3 schema-v3-migration/backfill tests, 3 parallel-scan/parser-backfill tests, 7 thumbnail-queue/backoff/startup-resume tests, and 2 legacy app-data migration tests; plus app compile checks. |
+| `cargo test --workspace` | 66 tests: 25 engine unit (generator search/filter/index-plan, watcher debounce/overflow/filtering, prune protection), 2 adapter-fixture, 2 catalog/FTS-migration, 7 generator-metadata container fixtures, 11 generator-origin classifier tests, 3 schema-v3-migration/backfill tests, 3 parallel-scan/parser-backfill tests, 7 thumbnail-queue/backoff/startup-resume tests, 2 cache-budget/orphan-cleanup tests, 2 real-filesystem watcher tests, and 2 legacy app-data migration tests; plus app compile checks. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- seed-app --root <dir> --data-dir <dir> --workers 12` | Read-only scan of a real folder into a catalog + thumbnail cache. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- queue-build --db <catalog.sqlite> --cache <dir> --workers 1` | Measure startup thumbnail-queue rebuild time for an existing catalog (fresh vs cached). |
 

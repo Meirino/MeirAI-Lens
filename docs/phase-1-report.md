@@ -253,3 +253,115 @@ remains sub-second for 22.5k rows. The catalog-first UI does not block on this
 scan: it renders the first gallery page from SQLite before `startup_ready`
 triggers the background pass, and scanning status/progress is shown
 non-blockingly while the user can browse, search, and open images.
+
+### M1-10 — Debounced filesystem watcher
+
+- `crates/engine/src/watcher.rs` uses `notify` (ReadDirectoryChangesW on
+  Windows) with recursive `WatchSet` root synchronization. `WatchDebouncer`
+  (default quiet window 700 ms, env `MEIRAI_LENS_WATCH_DEBOUNCE_MS`) coalesces
+  event bursts into one `WatchTrigger::Changed`; `Flag::Rescan`/overflow
+  notices become a sticky `WatchTrigger::Overflow`, which the Tauri watcher
+  thread handles with the same incremental rescan path.
+- Temp/partial files (`.tmp`, `.temp`, `.part`, `.partial`, `.crdownload`,
+  `.download`, `.swp`, `.lock`, leading `.`/`~`/`$`), non-image files,
+  ignored directories (`.git`, `node_modules`, `$RECYCLE.BIN`, etc.) and
+  `AccessKind` events are filtered out before they reach the debouncer.
+- Offline roots are skipped silently by `sync_roots` (checked with
+  `is_dir()`); watch/unwatch failures and native watcher errors are swallowed
+  so a root going offline causes neither an event storm nor an error. Root
+  sets are re-synced every 2 s, so newly added/removed/restored roots are
+  handled.
+- The watcher thread starts after first paint, and before triggering a scan it
+  waits until no visible thumbnail/preview I/O (`ui_io_busy`) or other scan is
+  active; it discards/coalesces events during the wait. The triggered scan is
+  the existing background incremental scan (`scan_root` skips unchanged row
+  headers via the worker pool).
+- The UI status polling treats a completed scan as dirty even if it started
+  and finished between 700 ms polls (by comparing idle indexed/error totals),
+  clears thumbnail URL caches and reloads the gallery, so both new and changed
+  files become visible without pressing Rescan.
+- Tests: `watcher.rs` unit tests cover debounce/coalescing, sticky overflow,
+  ignored temp/partial/non-image paths, and event classification;
+  `crates/engine/tests/watcher_fs.rs` verifies real recursive notifications on
+  Windows, offline-root skipping, ignored temp files, burst coalescing, and
+  restoring a root after it goes offline.
+
+### M1-13 — Configurable LRU thumbnail/preview cache budget
+
+- `ThumbService` now has a byte budget (`DEFAULT_CACHE_BUDGET_BYTES = 2 GiB`,
+  env `MEIRAI_LENS_CACHE_BUDGET_MB` default 2048; API
+  `with_cache_budget` / `set_cache_budget_bytes`). The default holds the full
+  22.5k thumbnail cache (~1 GB) with headroom.
+- Usage is tracked persistently by cache-file mtime: new renders create a
+  fresh mtime, and visible `ensure_thumbnail`/`ensure_preview` cache hits touch
+  mtime; background enqueues do not refresh recency.
+- `ThumbService::prune_cache(valid_paths)` first removes orphan `.jpg` cache
+  files (stale fingerprint/deleted row when `valid_paths` is supplied), then,
+  only when total valid bytes exceed the budget, removes least-recently-used
+  files oldest-first until usage drops to `CACHE_PRUNE_TARGET_PERCENT` (90%)
+  of the budget (hysteresis — no pruning while under budget).
+- Protection: queued/in-flight job destinations from the service state and all
+  files whose image ID is in the current viewport (`set_visible_ids`, fed by
+  the frontend's debounced `onVisibleChange` -> Tauri `set_visible_images`) are
+  never evicted. Tauri runs `prune_cache_with_catalog` after queue resume/scan
+  drain, using current catalog fingerprints as the valid path set.
+- Tests: `crates/engine/tests/cache_budget.rs` covers default budget sizing,
+  over-budget pruning to target, protected visible file, regeneration on
+  demand, hysteresis/no-op second pass, and orphan cleanup; a `thumbs.rs`
+  unit test verifies in-flight + visible protection even while over budget.
+- **Prune timing** (fast real cache, 1,341 images, seed-app cache 55.33 MB /
+  1,341 files):
+  - Under 2 GiB budget (scan only, no evictions): **16.47 ms**.
+  - 1 MiB budget on a copy: **179.95 ms**, removed 1,322 LRU files
+    (57,094,806 bytes), remaining 19 files / 919,249 bytes (target 0.9 MiB).
+  Reproduce with `meirai-lens-bench prune-cache --db <catalog> --cache <dir>
+  [--budget-mb N]`.
+
+### M1-14 — Milestone 1 benchmark comparison
+
+Final Phase 1 runs on the real libraries with the v0.2.14 build (parser v3,
+schema v3, default 2 scan I/O workers, default 2 GiB cache budget). Commands
+and raw artifacts live under `bench-out/m1-14/` and are summarized in
+`benchmarks/history.csv`.
+
+| Metric | Phase 0 baseline | Phase 1 final (v0.2.14) | Verdict |
+| --- | ---: | ---: | --- |
+| Fast SSD rows / size | 1,325 / 2.07 GiB | 1,341 / 2.09 GiB | live folder grew |
+| Cold HDD rows / size | 22,491 / 42.34 GiB | 22,491 / 42.34 GiB | unchanged |
+| Fast fresh metadata scan (`all`, 2 workers) | 1.53 s (1,325) / 4.65 s (Phase 1 baseline) | 2.80 s (1,341) | mixed/page-cache sensitive (fresh run after build; worker sweep warm 2w = 1.13 s) |
+| Cold HDD fresh metadata scan (`all`, 2 workers) | 319.71 s | 642.96 s (28.59 ms/file) | **worsened** vs single-reader baseline; HDD seek thrash with 2 workers (M1-07 note) |
+| Fast warm unchanged scan | n/a (Phase 0; 18 ms M1-01) | 37–60 ms | slower than old cached-`DirEntry` path, still skips all header reads |
+| Cold HDD warm unchanged scan | n/a (Phase 0; 197 ms M1-01) | 388 ms | slower than old cached-`DirEntry` path, still skips all header reads |
+| Fast full thumbnail corpus | 276.5 img/s, 4.79 s, 54.8 MB | 280.9 img/s, 4.77 s, 55.3 MB | **same / slightly improved** |
+| Cold HDD 1,200-image thumbnail sample | 33.2 img/s, 36.1 s, 52.6 MB | 33.1 img/s, 36.24 s, 52.6 MB | **same** |
+| Fast preview sample (48) | 128.9 img/s | 131.0 img/s | **same / slightly improved** |
+| Cold preview sample (48) | 116.2 img/s | 117.9 img/s | **same** (M1-07 run was 134.8; noise) |
+| Fast search browse p50 | 0.20 ms | 0.19 ms | **same / slightly improved** |
+| Fast broad text p50 / p95 | 1.06 / 1.18 ms | 1.03 / 1.07 ms | **slightly improved** |
+| Cold search browse p50 | 1.03 ms | 0.89 ms (0.85–0.89 across reruns) | **improved** |
+| Cold broad text p50 / p95 | 5.39 / 5.81 ms | 6.66–6.81 / 6.77–7.19 ms (two reruns; 9.46/9.66 first `all` pass) | **worsened ~1.3–1.4 ms p50** vs Phase 0; catalog grew 65.2 → 67.1 MB |
+| Queue build fresh / cached (fast, 1 worker) | not measured (M1-01 55.47 / 42.46 ms) | 50.06 / 43.97 ms | **same / slightly improved** |
+| Prune scan under 2 GiB budget | n/a | 16.47 ms | 1,341 files / 55.33 MB, 0 removed |
+| Prune over budget (1 MiB copy) | n/a | 179.95 ms | 1,322 LRU files removed; 19 files / 919,249 B remain |
+| Fast generator coverage (`all` catalog) | n/a | 1,200 automatic1111, 140 comfyui, 1 unknown | strong 1,340 / none 1 |
+| Cold generator coverage (`all` catalog) | n/a | 11,661 automatic1111, 7,587 comfyui, 2,864 unknown_ai_claim, 345 unknown, 34 openai | strong 19,248 / heuristic 2,898 / none 345 |
+
+**M1-14 takeaways:** thumbnail cache/resume, queue-build, prune timing, fast
+search, fast previews, fast scans and generator coverage are healthy; the
+1,341-image fast library grew slightly (+0.07 GiB) while cold rows stayed
+22,491. The clear regressions are on the **spinning HDD metadata scan**
+(642.96 s vs 319.71 s Phase 0 / 205.73 s after M1-02) because the parallel
+2-worker scan causes seek thrash, and on **cold broad-text search** p50/p95
+(+~1.3–1.4 ms; 65.2 → 67.1 MB catalog, no search code change in M1-10/M1-13).
+Warm unchanged scans are sub-second on both libraries and avoid all header
+reads, though explicit path-stat workers are slower than the old cached-dir
+18/197 ms path; cold HDD users can set `MEIRAI_LENS_SCAN_WORKERS=1` to avoid
+parallel seek thrash. Catalog size increased from 65.2 → 67.1 MB due to
+Phase 1 generator columns/index and schema metadata. No numeric regression
+thresholds were recorded in Phase 0/1 issues; these deltas are reported
+explicitly for M1-14 follow-up.
+
+Benchmark artifacts: `bench-out/m1-14/fast-all/results.json`,
+`bench-out/m1-14/cold-all/results.json`, `bench-out/m1-14/fast-search.log`,
+`cold-search-{1,2}.log`, `queue-*.log`, `prune-{under,over}.log`,
+`warm-{fast,cold}.log`; history rows appended in `benchmarks/history.csv`.

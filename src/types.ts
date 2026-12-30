@@ -108,6 +108,7 @@ export interface LibraryStatus {
   totalImages: number;
   favoriteCount: number;
   parserVersion: number;
+  scanSeq: number;
   dbPath: string;
   cacheDir: string;
 }

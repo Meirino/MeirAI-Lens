@@ -22,6 +22,7 @@ export const api = {
   rawMetadata: (id: number) => invoke<RawMetadataResponse>("raw_metadata", { id }),
   setFavorite: (id: number, favorite: boolean) =>
     invoke<boolean>("set_favorite_cmd", { id, favorite }),
+  setVisibleImages: (ids: number[]) => invoke<void>("set_visible_images", { ids }),
   ensureThumbnail: (id: number) => invoke<string>("ensure_thumbnail", { id }),
   ensurePreview: (id: number) => invoke<string>("ensure_preview", { id }),
   openImage: (id: number) => invoke<void>("open_image", { id }),

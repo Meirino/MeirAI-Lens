@@ -3,6 +3,58 @@
 All notable changes to MeirAI Lens are documented here. Releases follow the
 `0.<GitHub milestone number>.<completed issues on that milestone>` scheme.
 
+## v0.2.14 — 2026-12-30
+
+**Phase 1 complete** — Milestone 1 (Indexing, cache & generator origin),
+GitHub milestone #2, all 14 issues completed (#10–#23).
+
+### Added
+
+- **Bounded parallel metadata scan (M1-07):** ordered walker + bounded `IoPool`
+  (default 2 workers, `MEIRAI_LENS_SCAN_WORKERS` / `--scan-workers`), single
+  SQLite writer, 200-file batched transactions, unchanged-row header skip,
+  worker-count-invariant ordering, and preserved missing-file reconciliation.
+- **Low-priority parser backfill (M1-08):** `backfill_stale_metadata` reparses
+  stale `parser_version` rows headers-only in small committed batches, resumes
+  after interruption, preserves IDs/user data/cache keys, and pauses for scans
+  or visible thumbnail/preview I/O.
+- **Catalog-first startup (M1-09):** UI renders the existing catalog before
+  `startup_ready` starts a background incremental scan after first paint;
+  gallery remains interactive while scanning progress is shown non-blocking.
+- **Debounced filesystem watcher (M1-10):** recursive `notify` watcher with
+  700 ms quiet-window burst coalescing (`MEIRAI_LENS_WATCH_DEBOUNCE_MS`),
+  temp/partial/non-image filtering, silent offline-root handling, overflow →
+  incremental rescan, and low-priority watcher scans paused during visible
+  preview/thumbnail I/O. New/changed files appear without pressing Rescan.
+- **Configurable LRU cache budget (M1-13):** thumbnail/preview cache budget
+  (default 2 GiB, `MEIRAI_LENS_CACHE_BUDGET_MB`), mtime-based usage tracking,
+  prune to 90% target with hysteresis, protection for in-flight and current
+  viewport IDs, orphan cache cleanup, and `prune-cache` benchmark command.
+  Fast real-cache prune timing: 16.47 ms under budget (1,341 files / 55.33 MB);
+  179.95 ms for a 1 MiB over-budget copy removing 1,322 LRU files down to
+  919,249 bytes.
+- **Milestone 1 benchmark report (M1-14):** `docs/phase-1-report.md` updated
+  with Phase 0 comparisons, worker sweep, unchanged-start timings, generator
+  coverage, queue build, prune timing, and search regression results.
+
+### Changed / Fixed
+
+- `PARSER_VERSION` stays at 3; stale rows are now handled by the background
+  backfill rather than synchronously during the startup scan.
+- Thumbnail cache pruning uses file mtime as persistent LRU recency; visible
+  requests touch cache hits while background enqueues do not.
+- Frontend gallery reports viewport IDs for cache protection and refreshes
+  reliably after fast watcher-triggered scans that complete between polls.
+
+### Verification
+
+- `cargo test --workspace`: 66 tests passed.
+- `npm.cmd run build`: passed.
+- `cargo fmt --all -- --check`: clean.
+- Local release executable rebuilt for v0.2.14.
+
+### Earlier releases
+
 ## v0.2.8 — 2026-12-30
 
 Milestone 1 progress release (GitHub milestone #2, 8 completed issues:

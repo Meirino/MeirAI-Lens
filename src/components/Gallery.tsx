@@ -42,6 +42,8 @@ interface Props extends CardActions {
   focusTick: number;
   onLoadMore: () => void;
   onClearFilters: () => void;
+  /** Reports the current viewport image IDs for cache-budget protection. */
+  onVisibleChange?: (ids: number[]) => void;
 }
 
 export function Gallery({
@@ -60,6 +62,7 @@ export function Gallery({
   focusTick,
   onLoadMore,
   onClearFilters,
+  onVisibleChange,
   ...actions
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -173,6 +176,15 @@ export function Gallery({
     // Only react to the explicit restore signal.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusTick]);
+
+  // Report the current viewport to the backend (debounced) so LRU cache
+  // pruning never evicts visible thumbnails/previews.
+  useEffect(() => {
+    if (!onVisibleChange) return;
+    const ids = visible.map((p) => p.item.id);
+    const id = window.setTimeout(() => onVisibleChange(ids), 120);
+    return () => window.clearTimeout(id);
+  }, [visible, onVisibleChange]);
 
   const visibleIds = useMemo(() => new Set(visible.map((p) => p.item.id)), [visible]);
   const tabStopId = useMemo(() => {

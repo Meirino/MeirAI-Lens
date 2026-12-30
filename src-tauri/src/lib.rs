@@ -16,20 +16,26 @@ use meirai_lens_engine::index::{
 };
 use meirai_lens_engine::model::{
     AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RootInfo, SavedFilter,
-    ScanStatus, SearchRequest, SearchResponse, SortKey,
+    ScanStatus, SearchRequest, SearchResponse, SortKey, PREVIEW_SPEC, THUMB_SPEC,
 };
 use meirai_lens_engine::search::{search_images as engine_search_images, SearchError};
-use meirai_lens_engine::thumbs::ThumbService;
+use meirai_lens_engine::thumbs::{cache_abs_path, CachePruneReport, ThumbService};
+use meirai_lens_engine::watcher::{
+    WatchDebouncer, WatchInput, WatchSet, DEFAULT_WATCH_DEBOUNCE_MS,
+};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Manager, State};
 
 struct ScanController {
     status: Mutex<ScanStatus>,
     running: AtomicBool,
     pending: AtomicBool,
+    completed_seq: AtomicU64,
 }
 
 struct AppState {
@@ -192,6 +198,24 @@ fn scan_workers() -> usize {
         .unwrap_or(DEFAULT_SCAN_IO_WORKERS)
 }
 
+/// Thumbnail/preview cache budget in bytes, configurable in MiB (default 2048
+/// MiB = 2 GiB, enough for the full ~1 GiB 22.5k thumbnail cache).
+fn cache_budget_bytes() -> u64 {
+    let mb = std::env::var("MEIRAI_LENS_CACHE_BUDGET_MB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(2048);
+    mb.saturating_mul(1024 * 1024)
+}
+
+fn watch_debounce_ms() -> u64 {
+    std::env::var("MEIRAI_LENS_WATCH_DEBOUNCE_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|ms| (50..=60_000).contains(ms))
+        .unwrap_or(DEFAULT_WATCH_DEBOUNCE_MS)
+}
+
 fn update_status(scan: &ScanController, f: impl FnOnce(&mut ScanStatus)) {
     if let Ok(mut status) = scan.status.lock() {
         f(&mut status);
@@ -228,6 +252,7 @@ fn trigger_scan(db_path: PathBuf, thumbs: Arc<ThumbService>, scan: Arc<ScanContr
                 s.running = false;
                 s.phase = "idle".into();
             });
+            scan.completed_seq.fetch_add(1, Ordering::SeqCst);
             scan.running.store(false, Ordering::SeqCst);
             if scan.pending.swap(false, Ordering::SeqCst) {
                 let _ = trigger_scan(db_path, thumbs, scan);
@@ -329,6 +354,9 @@ fn run_scan_cycle(
         .map_err(|e| e.message)?;
     drop(conn);
     track_background_thumbs(thumbs, scan);
+    if let Err(err) = prune_cache_with_catalog(db_path, thumbs) {
+        eprintln!("MeirAI Lens: cache prune failed: {err}");
+    }
     Ok(())
 }
 
@@ -439,6 +467,113 @@ fn resume_background_queue(
         .map_err(|e| e.message)?;
     drop(conn);
     track_background_thumbs(thumbs, scan);
+    if let Err(err) = prune_cache_with_catalog(db_path, thumbs) {
+        eprintln!("MeirAI Lens: cache prune failed: {err}");
+    }
+    Ok(())
+}
+
+/// Remove orphan/old-fingerprint cache files and enforce the configured LRU
+/// budget against current catalog fingerprints (M1-13).
+fn prune_cache_with_catalog(
+    db_path: &Path,
+    thumbs: &Arc<ThumbService>,
+) -> Result<CachePruneReport, String> {
+    let conn = open_reader(db_path).map_err(|e| e.to_string())?;
+    let mut valid: HashSet<PathBuf> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, size_bytes, mtime_ns FROM images")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, size, mtime) = row.map_err(|e| e.to_string())?;
+            for spec in [THUMB_SPEC, PREVIEW_SPEC] {
+                valid.insert(cache_abs_path(thumbs.cache_dir(), id, size, mtime, spec));
+            }
+        }
+    }
+    let report = thumbs.prune_cache(Some(&valid))?;
+    if report.orphan_files_removed > 0 || report.lru_files_removed > 0 {
+        eprintln!(
+            "MeirAI Lens: cache prune removed {} orphan files ({} bytes) and {} LRU files ({} bytes); {} bytes remain",
+            report.orphan_files_removed,
+            report.orphan_bytes_removed,
+            report.lru_files_removed,
+            report.lru_bytes_removed,
+            report.remaining_bytes
+        );
+    }
+    Ok(report)
+}
+
+/// Debounced filesystem watcher loop (M1-10). Native events are filtered
+/// (temp/partial/non-image ignored) and coalesced; overflow notices become an
+/// incremental rescan; watcher-triggered scans run low priority and wait while
+/// a visible preview/thumbnail request or another scan is active.
+fn run_watcher_thread(
+    db_path: &Path,
+    thumbs: &Arc<ThumbService>,
+    scan: &Arc<ScanController>,
+    ui_ready: &Arc<AtomicBool>,
+    ui_io_busy: &Arc<AtomicUsize>,
+) -> Result<(), String> {
+    while !ui_ready.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (tx, rx) = mpsc::channel::<WatchInput>();
+    let mut watcher = WatchSet::new(tx)?;
+    let mut debouncer = WatchDebouncer::new(Duration::from_millis(watch_debounce_ms()));
+    let mut last_sync: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        if last_sync
+            .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+            .unwrap_or(true)
+        {
+            if let Ok(conn) = open_reader(db_path) {
+                if let Ok(roots) = list_roots(&conn) {
+                    let paths: Vec<PathBuf> = roots
+                        .into_iter()
+                        .map(|root| PathBuf::from(root.path))
+                        .collect();
+                    watcher.sync_roots(&paths);
+                }
+            }
+            last_sync = Some(now);
+        }
+        let mut timeout = Duration::from_millis(100);
+        if let Some(deadline) = debouncer.next_deadline() {
+            let until = deadline.saturating_duration_since(Instant::now());
+            timeout = timeout.min(until.max(Duration::from_millis(1)));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(input) => debouncer.record(input, Instant::now()),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(input) = rx.try_recv() {
+            debouncer.record(input, Instant::now());
+        }
+        if debouncer.poll(Instant::now()).is_some() {
+            loop {
+                while rx.try_recv().is_ok() {}
+                if ui_io_busy.load(Ordering::SeqCst) == 0 && !scan.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = trigger_scan(db_path.to_path_buf(), thumbs.clone(), scan.clone());
+        }
+    }
     Ok(())
 }
 
@@ -464,6 +599,7 @@ fn library_status(state: State<'_, AppState>) -> Result<LibraryStatus, String> {
         total_images: total,
         favorite_count: favs,
         parser_version: meirai_lens_engine::metadata::PARSER_VERSION,
+        scan_seq: state.scan.completed_seq.load(Ordering::SeqCst),
         db_path: state.db_path.to_string_lossy().to_string(),
         cache_dir: state.cache_dir.to_string_lossy().to_string(),
     })
@@ -599,6 +735,13 @@ async fn set_favorite_cmd(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Frontend reports the currently visible gallery image IDs so LRU cache
+/// pruning never evicts thumbnails/previews for the current viewport (M1-13).
+#[tauri::command]
+fn set_visible_images(state: State<'_, AppState>, ids: Vec<i64>) {
+    state.thumbs.set_visible_ids(ids);
 }
 
 #[tauri::command]
@@ -905,7 +1048,11 @@ pub fn run() {
             let roots = list_roots(&conn)?;
             drop(conn);
 
-            let thumbs = Arc::new(ThumbService::new(cache_dir.clone(), thumb_workers()));
+            let thumbs = Arc::new(ThumbService::with_cache_budget(
+                cache_dir.clone(),
+                thumb_workers(),
+                cache_budget_bytes(),
+            ));
             let scan = Arc::new(ScanController {
                 status: Mutex::new(ScanStatus {
                     phase: "idle".into(),
@@ -918,6 +1065,7 @@ pub fn run() {
                 }),
                 running: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
+                completed_seq: AtomicU64::new(0),
             });
             let ui_ready = Arc::new(AtomicBool::new(false));
             let ui_io_busy = Arc::new(AtomicUsize::new(0));
@@ -975,6 +1123,30 @@ pub fn run() {
                 // `startup_ready` after the catalog's first frame is painted,
                 // which starts the background incremental scan.
             }
+
+            // M1-10: debounced low-priority filesystem watcher. Always spawn
+            // (it syncs enabled roots every 2 s, so roots added later are
+            // watched too); offline roots are skipped and watcher-triggered
+            // scans pause while a visible preview/thumbnail request is active.
+            let watch_db = db_path.clone();
+            let watch_thumbs = thumbs.clone();
+            let watch_scan = scan.clone();
+            let watch_ready = ui_ready.clone();
+            let watch_busy = ui_io_busy.clone();
+            std::thread::Builder::new()
+                .name("afb-watch".into())
+                .spawn(move || {
+                    if let Err(err) = run_watcher_thread(
+                        &watch_db,
+                        &watch_thumbs,
+                        &watch_scan,
+                        &watch_ready,
+                        &watch_busy,
+                    ) {
+                        eprintln!("MeirAI Lens: filesystem watcher stopped: {err}");
+                    }
+                })
+                .ok();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -987,6 +1159,7 @@ pub fn run() {
             get_image_detail_cmd,
             raw_metadata,
             set_favorite_cmd,
+            set_visible_images,
             ensure_thumbnail,
             ensure_preview,
             open_image,

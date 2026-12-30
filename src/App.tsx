@@ -105,6 +105,20 @@ export default function App() {
   const pendingListRefreshRef = useRef(false);
   const overlayIdsRef = useRef({ detailId: null as number | null, quickId: null as number | null });
   overlayIdsRef.current = { detailId, quickId };
+  const visibleGalleryIdsRef = useRef<number[]>([]);
+  const syncVisibleImages = useCallback((ids: number[]) => {
+    visibleGalleryIdsRef.current = ids;
+    const protectedIds = new Set(ids);
+    if (overlayIdsRef.current.detailId != null) protectedIds.add(overlayIdsRef.current.detailId);
+    if (overlayIdsRef.current.quickId != null) protectedIds.add(overlayIdsRef.current.quickId);
+    void api.setVisibleImages(Array.from(protectedIds)).catch(() => {
+      /* non-fatal: pruning protection is best-effort */
+    });
+  }, []);
+
+  useEffect(() => {
+    syncVisibleImages(visibleGalleryIdsRef.current);
+  }, [detailId, quickId, syncVisibleImages]);
 
   const notify = useCallback((message: string, kind: "ok" | "error" = "ok") => {
     setToast({ message, kind });
@@ -130,14 +144,17 @@ export default function App() {
       }
       const finished = !!prev && prev.scan.running && !s.scan.running;
       const countChanged = !!prev && prev.totalImages !== s.totalImages;
+      // Monotonic completed-scan sequence: detects even a very fast
+      // watcher-triggered scan that begins and ends between 700 ms polls.
+      const scanCompleted = !!prev && s.scanSeq !== prev.scanSeq;
       const progress =
         s.scan.running &&
         s.scan.indexed >= lastReloadRef.current.indexed + 300 &&
         now - lastReloadRef.current.time > 1500;
       const firstLoad = prev == null && s.totalImages > 0;
-      if (finished || (countChanged && !s.scan.running) || progress || firstLoad) {
+      if (finished || scanCompleted || (countChanged && !s.scan.running) || progress || firstLoad) {
         lastReloadRef.current = { time: now, indexed: s.scan.indexed };
-        if (finished) clearImageUrlCaches();
+        if (finished || scanCompleted) clearImageUrlCaches();
         // Do not swap the result list out from under an open detail/quick-look
         // view; refresh as soon as the overlay closes instead.
         if (overlayIdsRef.current.detailId != null || overlayIdsRef.current.quickId != null) {
@@ -700,6 +717,7 @@ export default function App() {
               focusTick={focusTick}
               onLoadMore={loadMore}
               onClearFilters={clearFilters}
+              onVisibleChange={syncVisibleImages}
               onOpenDetail={setDetailId}
               onQuickLook={(id) => {
                 setDetailId(null);

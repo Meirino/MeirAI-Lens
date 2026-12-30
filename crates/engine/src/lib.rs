@@ -12,3 +12,4 @@ pub mod model;
 pub mod search;
 pub mod sys;
 pub mod thumbs;
+pub mod watcher;

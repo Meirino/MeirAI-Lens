@@ -174,6 +174,9 @@ pub struct LibraryStatus {
     pub total_images: i64,
     pub favorite_count: i64,
     pub parser_version: u32,
+    /// Monotonic count of completed background scans; lets the UI detect even
+    /// very fast watcher-triggered scans that finish between status polls.
+    pub scan_seq: u64,
     pub db_path: String,
     pub cache_dir: String,
 }

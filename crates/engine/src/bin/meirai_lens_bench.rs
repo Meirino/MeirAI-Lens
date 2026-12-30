@@ -7,6 +7,8 @@
 //!   meirai-lens-bench seed-app --root <dir> --data-dir <dir> [--workers 12] [--no-thumbs]
 //!       [--scan-workers N]
 //!   meirai-lens-bench queue-build --db <catalog.sqlite> --cache <dir> [--workers 1]
+//!   meirai-lens-bench prune-cache --db <catalog.sqlite> --cache <dir> [--budget-mb 2048]
+//!   meirai-lens-bench search-bench --db <catalog.sqlite> [--label <name>]
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -22,9 +24,10 @@ use meirai_lens_engine::metadata::PARSER_VERSION;
 use meirai_lens_engine::model::{SearchRequest, SortKey, PREVIEW_SPEC, THUMB_SPEC};
 use meirai_lens_engine::search::{explain_search, search_images, sqlite_version};
 use meirai_lens_engine::sys::process_memory_bytes;
-use meirai_lens_engine::thumbs::{ThumbService, PREVIEW_EDGE, THUMB_EDGE};
+use meirai_lens_engine::thumbs::{cache_abs_path, ThumbService, PREVIEW_EDGE, THUMB_EDGE};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -728,6 +731,77 @@ fn queue_build(db: &str, cache_dir: &Path, workers: usize) -> Result<(), String>
     Ok(())
 }
 
+/// Time one cache prune pass against a real catalog (M1-14 prune timing).
+fn prune_cache(db: &str, cache_dir: &Path, budget_mb: u64) -> Result<(), String> {
+    let conn = open_reader(Path::new(db)).map_err(|e| e.to_string())?;
+    let mut valid: HashSet<PathBuf> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, size_bytes, mtime_ns FROM images")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, size, mtime) = row.map_err(|e| e.to_string())?;
+            for spec in [THUMB_SPEC, PREVIEW_SPEC] {
+                valid.insert(cache_abs_path(cache_dir, id, size, mtime, spec));
+            }
+        }
+    }
+    let budget = budget_mb.saturating_mul(1024 * 1024);
+    let svc = ThumbService::with_cache_budget(cache_dir.to_path_buf(), 1, budget);
+    let started = Instant::now();
+    let report = svc.prune_cache(Some(&valid))?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "prune-cache: db={db} cache={} budget_mb={budget_mb} scanned_files={} scanned_bytes={} orphan_files_removed={} orphan_bytes_removed={} lru_files_removed={} lru_bytes_removed={} protected_files={} remaining_files={} remaining_bytes={} elapsed_ms={:.2}",
+        cache_dir.display(),
+        report.scanned_files,
+        report.scanned_bytes,
+        report.orphan_files_removed,
+        report.orphan_bytes_removed,
+        report.lru_files_removed,
+        report.lru_bytes_removed,
+        report.protected_files,
+        report.remaining_files,
+        report.remaining_bytes,
+        elapsed_ms
+    );
+    Ok(())
+}
+
+fn generator_coverage(conn: &Connection) -> Value {
+    let mut rows_out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT generator, generator_confidence, COUNT(*) FROM images
+         WHERE missing=0 GROUP BY 1,2 ORDER BY 3 DESC, 1 ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (generator, confidence, count) in rows.flatten() {
+                rows_out.push(json!({
+                    "generator": generator,
+                    "confidence": confidence,
+                    "count": count,
+                }));
+            }
+        }
+    }
+    Value::Array(rows_out)
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -780,6 +854,41 @@ fn main() {
             .unwrap_or(1);
         if let Err(e) = queue_build(&db, &cache, workers) {
             eprintln!("queue-build failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cmd == "search-bench" {
+        let db = opt(&opts, "db").expect("--db is required for search-bench");
+        let conn = open_reader(Path::new(&db)).expect("open reader");
+        let db_bytes = fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
+        let total_rows: i64 = meirai_lens_engine::db::total_images(&conn).unwrap_or(0);
+        let report = run_real_search_bench(&conn, db_bytes, total_rows);
+        if let Some(cases) = report.get("cases").and_then(|v| v.as_array()) {
+            for c in cases {
+                println!(
+                    "search {:30} total={:>6} p50={:>7.2}ms p95={:>7.2}ms",
+                    c["name"].as_str().unwrap_or(""),
+                    c["total"].as_u64().unwrap_or(0),
+                    c["p50Ms"].as_f64().unwrap_or(0.0),
+                    c["p95Ms"].as_f64().unwrap_or(0.0)
+                );
+            }
+        }
+        if let Some(label) = opt(&opts, "label") {
+            println!("label: {label}");
+        }
+        return;
+    }
+    if cmd == "prune-cache" {
+        let db = opt(&opts, "db").expect("--db is required for prune-cache");
+        let cache =
+            PathBuf::from(opt(&opts, "cache").expect("--cache is required for prune-cache"));
+        let budget_mb: u64 = opt(&opts, "budget-mb")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2048);
+        if let Err(e) = prune_cache(&db, &cache, budget_mb) {
+            eprintln!("prune-cache failed: {e}");
             std::process::exit(1);
         }
         return;
@@ -880,6 +989,8 @@ fn main() {
         total_rows
     );
     eprintln!("metadata coverage: {coverage}");
+    let generator_coverage = generator_coverage(&conn);
+    eprintln!("generator coverage: {generator_coverage}");
     eprintln!("memory after metadata scan: {mem_after_meta}");
 
     // 3. Search benchmark on the real catalog.
@@ -1011,6 +1122,7 @@ fn main() {
         "root": root,
         "parserVersion": PARSER_VERSION,
         "scanIoWorkers": scan_workers,
+        "generatorCoverage": generator_coverage,
         "sqliteVersion": sqlite_version(),
         "machine": {
             "logicalCpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),

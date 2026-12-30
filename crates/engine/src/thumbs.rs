@@ -10,18 +10,39 @@ use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageReader, RgbImage};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const THUMB_EDGE: u32 = 512;
 pub const PREVIEW_EDGE: u32 = 1600;
 pub const JPEG_QUALITY: u8 = 82;
 const MAX_DECODE_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Default thumbnail/preview cache budget: 2 GiB. Holds the full 22.5k-image
+/// thumbnail cache (~1 GB) with headroom; configurable via env/API.
+pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// When over budget, prune until usage is back to ~90% of the budget
+/// (hysteresis avoids pruning on every tiny write).
+pub const CACHE_PRUNE_TARGET_PERCENT: u64 = 90;
+
+/// Result of one LRU/orphan cache prune pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CachePruneReport {
+    pub scanned_files: usize,
+    pub scanned_bytes: u64,
+    pub orphan_files_removed: usize,
+    pub orphan_bytes_removed: u64,
+    pub lru_files_removed: usize,
+    pub lru_bytes_removed: u64,
+    pub protected_files: usize,
+    pub remaining_files: usize,
+    pub remaining_bytes: u64,
+}
 
 /// Retry backoff for transient thumbnail failures (locked file, temporary I/O
 /// error, etc.). The delay doubles with each failed attempt, starting at
@@ -256,12 +277,15 @@ struct State {
     low_q: VecDeque<String>,
     waiters: HashMap<String, Vec<Sender<Result<PathBuf, String>>>>,
     failures: HashMap<String, FailureState>,
+    /// Image IDs currently in the UI viewport (protected from LRU pruning).
+    visible_ids: HashSet<i64>,
     shutdown: bool,
 }
 
 struct Inner {
     cache_dir: PathBuf,
     retry_policy: ThumbRetryPolicy,
+    cache_budget_bytes: AtomicU64,
     state: Mutex<State>,
     cv: Condvar,
     completed: AtomicU64,
@@ -288,16 +312,37 @@ impl ThumbService {
         workers: usize,
         retry_policy: ThumbRetryPolicy,
     ) -> Self {
+        Self::build(cache_dir, workers, retry_policy, DEFAULT_CACHE_BUDGET_BYTES)
+    }
+
+    /// Create a service with an explicit cache budget (M1-13).
+    pub fn with_cache_budget(cache_dir: PathBuf, workers: usize, budget_bytes: u64) -> Self {
+        Self::build(
+            cache_dir,
+            workers,
+            ThumbRetryPolicy::default(),
+            budget_bytes,
+        )
+    }
+
+    fn build(
+        cache_dir: PathBuf,
+        workers: usize,
+        retry_policy: ThumbRetryPolicy,
+        budget_bytes: u64,
+    ) -> Self {
         let workers = workers.clamp(1, 32);
         let inner = Arc::new(Inner {
             cache_dir,
             retry_policy,
+            cache_budget_bytes: AtomicU64::new(budget_bytes),
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 high_q: VecDeque::new(),
                 low_q: VecDeque::new(),
                 waiters: HashMap::new(),
                 failures: HashMap::new(),
+                visible_ids: HashSet::new(),
                 shutdown: false,
             }),
             cv: Condvar::new(),
@@ -417,8 +462,127 @@ impl ThumbService {
         }
     }
 
+    pub fn cache_budget_bytes(&self) -> u64 {
+        self.inner.cache_budget_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_cache_budget_bytes(&self, bytes: u64) {
+        self.inner
+            .cache_budget_bytes
+            .store(bytes, Ordering::Relaxed);
+    }
+
+    /// Replace the protected current-viewport image IDs. Pruning keeps every
+    /// thumbnail/preview file belonging to these IDs (M1-13).
+    pub fn set_visible_ids(&self, ids: impl IntoIterator<Item = i64>) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.visible_ids.clear();
+            state.visible_ids.extend(ids);
+        }
+    }
+
+    /// Prune orphan and least-recently-used cache files (M1-13).
+    ///
+    /// Usage is tracked by cache-file mtime: successful renders create a fresh
+    /// file and visible cache hits touch mtime. When total valid cache bytes
+    /// exceed the budget, oldest files are removed until usage drops to
+    /// `CACHE_PRUNE_TARGET_PERCENT` (~90%) of the budget; under budget no LRU
+    /// eviction happens. Files for queued/in-flight jobs and visible image IDs
+    /// are never evicted. `valid_paths`, when supplied, marks all other `.jpg`
+    /// files under `thumbs/`/`previews/` as orphans (stale fingerprints or
+    /// deleted rows) and removes them too.
+    pub fn prune_cache(
+        &self,
+        valid_paths: Option<&HashSet<PathBuf>>,
+    ) -> Result<CachePruneReport, String> {
+        let budget = self.cache_budget_bytes();
+        let target = ((budget as u128 * CACHE_PRUNE_TARGET_PERCENT as u128) / 100) as u64;
+        let (protected_paths, visible_ids) = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| "thumbnail queue poisoned")?;
+            let paths: HashSet<PathBuf> = state
+                .entries
+                .values()
+                .map(|entry| entry.job.dst.clone())
+                .collect();
+            (paths, state.visible_ids.clone())
+        };
+
+        let mut files: Vec<CacheFile> = Vec::new();
+        collect_cache_files(&self.inner.cache_dir, &mut files);
+        let mut report = CachePruneReport::default();
+        let mut survivors: Vec<CacheFile> = Vec::new();
+
+        for file in files {
+            report.scanned_files += 1;
+            report.scanned_bytes = report.scanned_bytes.saturating_add(file.bytes);
+            let protected = protected_paths.contains(&file.path)
+                || cache_file_image_id(&file.path)
+                    .map(|id| visible_ids.contains(&id))
+                    .unwrap_or(false);
+            if protected {
+                report.protected_files += 1;
+            }
+            let is_orphan = valid_paths
+                .map(|valid| !valid.contains(&file.path))
+                .unwrap_or(false);
+            if is_orphan && !protected {
+                match fs::remove_file(&file.path) {
+                    Ok(()) => {
+                        report.orphan_files_removed += 1;
+                        report.orphan_bytes_removed =
+                            report.orphan_bytes_removed.saturating_add(file.bytes);
+                        continue;
+                    }
+                    Err(_) => {
+                        survivors.push(file);
+                        continue;
+                    }
+                }
+            }
+            survivors.push(file);
+        }
+
+        let mut total_bytes: u64 = survivors.iter().map(|f| f.bytes).sum();
+        if total_bytes > budget {
+            // LRU: oldest mtime first, deterministic path tie-breaker.
+            survivors.sort_by(|a, b| {
+                a.modified
+                    .cmp(&b.modified)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            for file in &survivors {
+                if total_bytes <= target {
+                    break;
+                }
+                let protected = protected_paths.contains(&file.path)
+                    || cache_file_image_id(&file.path)
+                        .map(|id| visible_ids.contains(&id))
+                        .unwrap_or(false);
+                if protected {
+                    continue;
+                }
+                if fs::remove_file(&file.path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(file.bytes);
+                    report.lru_files_removed += 1;
+                    report.lru_bytes_removed = report.lru_bytes_removed.saturating_add(file.bytes);
+                }
+            }
+        }
+
+        let removed_files = report.orphan_files_removed + report.lru_files_removed;
+        let removed_bytes = report.orphan_bytes_removed + report.lru_bytes_removed;
+        report.remaining_files = report.scanned_files.saturating_sub(removed_files);
+        report.remaining_bytes = report.scanned_bytes.saturating_sub(removed_bytes);
+        Ok(report)
+    }
+
     fn ensure_job(&self, job: Job, high: bool, bypass_backoff: bool) -> Result<PathBuf, String> {
         if job.dst.is_file() {
+            touch_cache_file(&job.dst);
             return Ok(job.dst);
         }
         let (tx, rx) = mpsc::channel();
@@ -564,6 +728,64 @@ impl ThumbService {
 impl Drop for ThumbService {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct CacheFile {
+    path: PathBuf,
+    bytes: u64,
+    modified: SystemTime,
+}
+
+/// Track cache usage for LRU: update mtime on visible cache hits. Background
+/// enqueues deliberately do not touch files, so only actual usage refreshes
+/// recency.
+fn touch_cache_file(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// Cache filenames start with the image ID in lowercase hex:
+/// `<id:x>_<size:x>_<mtime:x>_<spec>_<edge>.jpg`.
+fn cache_file_image_id(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let prefix = name.split('_').next()?;
+    i64::from_str_radix(prefix, 16).ok()
+}
+
+fn collect_cache_files(dir: &Path, out: &mut Vec<CacheFile>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_cache_files(&path, out);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let is_jpg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("jpg"))
+            .unwrap_or(false);
+        if !is_jpg {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        out.push(CacheFile {
+            path,
+            bytes: meta.len(),
+            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        });
     }
 }
 
@@ -778,6 +1000,53 @@ mod tests {
         assert!(completed >= 12);
         let expected = cache_abs_path(&cache, 100, 10, 100, THUMB_SPEC);
         assert!(expected.is_file());
+    }
+
+    #[test]
+    fn prune_protects_in_flight_and_visible_cache_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let mut paths = Vec::new();
+        let now = SystemTime::now();
+        for id in 1..=4i64 {
+            let path = cache_abs_path(&cache, id, 100, 100, THUMB_SPEC);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![b'x'; 1000]).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(now - Duration::from_secs((5 - id as u64) * 60))
+                .unwrap();
+            paths.push(path);
+        }
+        // 4 x 1000 = 4000 bytes; budget 1500 -> target 1350.
+        let svc = ThumbService::with_cache_budget(cache.clone(), 1, 1500);
+        svc.set_visible_ids([1]);
+        // Simulate an in-flight job whose destination cache file already exists
+        // (for example a prune racing the final rename of a render).
+        let job = Job {
+            cache_key: paths[1].to_string_lossy().to_string(),
+            src: dir.path().join("source.png"),
+            dst: paths[1].clone(),
+            spec: RenderSpec::thumb(),
+            id: 2,
+            spec_name: THUMB_SPEC,
+        };
+        svc.inner.state.lock().unwrap().entries.insert(
+            job.cache_key.clone(),
+            JobEntry {
+                job,
+                high: true,
+                in_flight: true,
+            },
+        );
+        let report = svc.prune_cache(None).unwrap();
+        assert!(paths[0].is_file(), "visible id 1 must survive");
+        assert!(paths[1].is_file(), "in-flight id 2 must survive");
+        assert!(!paths[2].is_file(), "oldest unprotected id 3 removed");
+        assert!(!paths[3].is_file(), "oldest unprotected id 4 removed");
+        assert_eq!(report.lru_files_removed, 2, "report: {report:?}");
+        assert_eq!(report.protected_files, 2);
+        assert_eq!(report.remaining_files, 2);
+        assert_eq!(report.remaining_bytes, 2000);
     }
 
     #[test]
