@@ -12,7 +12,7 @@ use crate::model::{
     ImageCard, ImageDetail, MetaPair, RawBlockInfo, RawMetadataResponse, ScanStatus,
 };
 use crate::search::SearchError;
-use crate::thumbs::ThumbService;
+use crate::thumbs::{EnqueueOutcome, ThumbService};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -429,8 +429,17 @@ fn format_from_ext(ext: &str) -> String {
     .into()
 }
 
-/// Queue a low-priority background thumbnail for every online image that does
-/// not yet have a cache file. Streams rows, so memory stays flat at 500k.
+/// Rebuild the low-priority background thumbnail queue from online catalog
+/// rows that lack a cache file. Used at startup (to resume a fill interrupted
+/// by closing the app) and after each scan. Streams rows so memory stays flat
+/// at 500k.
+///
+/// Rows with `metadata_state='error'` are never enqueued (their files already
+/// failed container parsing; they stay visible in the catalog/UI). Cache hits
+/// are skipped without locking; rows already queued (including high-priority
+/// viewport work) are deduplicated by the thumbnail service; rows in
+/// transient-failure backoff are skipped until their backoff expires or their
+/// file fingerprint changes.
 pub fn enqueue_background_thumbs(
     conn: &Connection,
     roots: &[(i64, String)],
@@ -441,7 +450,9 @@ pub fn enqueue_background_thumbs(
     let mut queued = 0usize;
     let mut stmt = conn.prepare(
         "SELECT i.id, i.root_id, i.rel_path, i.size_bytes, i.mtime_ns
-         FROM images i WHERE i.missing=0 ORDER BY i.mtime_ns DESC, i.id DESC",
+         FROM images i
+         WHERE i.missing=0 AND i.metadata_state!='error'
+         ORDER BY i.mtime_ns DESC, i.id DESC",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -462,8 +473,10 @@ pub fn enqueue_background_thumbs(
         if dst.is_file() {
             continue;
         }
-        thumbs.enqueue_background(id, &abs, size, mtime)?;
-        queued += 1;
+        match thumbs.enqueue_background(id, &abs, size, mtime)? {
+            EnqueueOutcome::Queued => queued += 1,
+            EnqueueOutcome::AlreadyQueued | EnqueueOutcome::Cached | EnqueueOutcome::Backoff => {}
+        }
     }
     Ok(queued)
 }
@@ -496,20 +509,30 @@ pub fn get_card(conn: &Connection, id: i64) -> Result<Option<ImageCard>, SearchE
     Ok(card)
 }
 
+/// Resolve the on-disk source path, fingerprint and metadata state for an
+/// image row. Callers generating thumbnails use this to skip
+/// `metadata_state='error'` rows without enqueueing a guaranteed-failing job.
+pub fn image_source_with_state(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(PathBuf, i64, i64, String)>, SearchError> {
+    let row: Option<(String, String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT r.path, i.rel_path, i.size_bytes, i.mtime_ns, i.metadata_state
+             FROM images i JOIN roots r ON r.id=i.root_id WHERE i.id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(root, rel, size, mtime, state)| (path_to_abs(&root, &rel), size, mtime, state)))
+}
+
 /// Resolve the on-disk source path and fingerprint for an image row.
 pub fn image_source(
     conn: &Connection,
     id: i64,
 ) -> Result<Option<(PathBuf, i64, i64)>, SearchError> {
-    let row: Option<(String, String, i64, i64)> = conn
-        .query_row(
-            "SELECT r.path, i.rel_path, i.size_bytes, i.mtime_ns
-             FROM images i JOIN roots r ON r.id=i.root_id WHERE i.id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    Ok(row.map(|(root, rel, size, mtime)| (path_to_abs(&root, &rel), size, mtime)))
+    Ok(image_source_with_state(conn, id)?.map(|(path, size, mtime, _state)| (path, size, mtime)))
 }
 
 pub fn get_image_detail(conn: &Connection, id: i64) -> Result<Option<ImageDetail>, SearchError> {
