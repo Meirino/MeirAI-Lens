@@ -1,0 +1,117 @@
+name: UI smoke (nightly)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-ui-smoke:
+    name: Windows WebView2 smoke (synthetic demo data)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build benchmark binary and debug app
+        run: |
+          cargo build --release -p meirai-lens-engine --bin meirai-lens-bench
+          npx tauri build --debug --no-bundle
+
+      - name: Generate safe synthetic demo library
+        run: python scripts/make_demo_images.py
+
+      - name: Seed synthetic demo catalog
+        shell: pwsh
+        run: |
+          .\target\release\meirai-lens-bench.exe seed-app --root "$PWD\demo\images" --data-dir bench-out\demo-smoke-data --workers 6
+
+      - name: Library smoke (launch app + CDP checks)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:MEIRAI_LENS_DATA_DIR = "$PWD\bench-out\demo-smoke-data"
+          $env:MEIRAI_LENS_NO_AUTOSCAN = "1"
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+          $app = Start-Process -FilePath "$PWD\target\debug\meirai-lens.exe" -PassThru
+          try {
+            Start-Sleep -Seconds 6
+            python scripts/ui_smoke.py 2>&1 | Tee-Object -FilePath bench-out\ui-smoke.log
+            if ($LASTEXITCODE -ne 0) { throw "Library UI smoke failed with exit code $LASTEXITCODE" }
+          } finally {
+            if ($app -and !$app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+            Get-Process -Name meirai-lens -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: First-run smoke (welcome -> add_root -> scan -> gallery)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item -Recurse -Force bench-out\ui-first-run-data -ErrorAction SilentlyContinue
+          $env:MEIRAI_LENS_DATA_DIR = "$PWD\bench-out\ui-first-run-data"
+          $env:MEIRAI_LENS_NO_AUTOSCAN = "1"
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+          $app = Start-Process -FilePath "$PWD\target\debug\meirai-lens.exe" -PassThru
+          try {
+            Start-Sleep -Seconds 6
+            python scripts/ui_first_run_smoke.py 2>&1 | Tee-Object -FilePath bench-out\ui-first-run-smoke.log
+            if ($LASTEXITCODE -ne 0) { throw "First-run UI smoke failed with exit code $LASTEXITCODE" }
+          } finally {
+            if ($app -and !$app.HasExited) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+            Get-Process -Name meirai-lens -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload smoke logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-smoke-logs
+          path: bench-out/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload synthetic screenshots
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-smoke-screenshots
+          path: docs/assets/*.png
+          retention-days: 7
+          if-no-files-found: ignore
