@@ -1,16 +1,16 @@
 [package]
-name = "afb-engine"
+name = "meirai-lens-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "afb_engine"
+name = "meirai_lens_engine"
 path = "src/lib.rs"
 
 [[bin]]
-name = "phase0-bench"
-path = "src/bin/phase0_bench.rs"
+name = "meirai-lens-bench"
+path = "src/bin/meirai_lens_bench.rs"
 
 [dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }

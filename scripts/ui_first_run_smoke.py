@@ -4,8 +4,8 @@ Flow: empty catalog → welcome screen → add_root (same Tauri command as the
 folder picker) → background metadata scan + thumbnail fill → populated gallery.
 
 Launch the debug app with:
-  AFB_DATA_DIR=<repo>/bench-out/ui-first-run-data   (empty directory)
-  AFB_NO_AUTOSCAN=1
+  MEIRAI_LENS_DATA_DIR=<repo>/bench-out/ui-first-run-data   (empty directory)
+  MEIRAI_LENS_NO_AUTOSCAN=1
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222
 
 Then run: python scripts/ui_first_run_smoke.py
@@ -32,8 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from cdp import CDP  # noqa: E402
 
-IMAGE_ROOT = Path(os.environ.get("AFB_FIRST_RUN_ROOT", str(ROOT / "demo" / "images")))
-DATA_DIR = Path(os.environ.get("AFB_FIRST_RUN_DATA", str(ROOT / "bench-out" / "ui-first-run-data")))
+IMAGE_ROOT = Path(os.environ.get("MEIRAI_LENS_FIRST_RUN_ROOT", str(ROOT / "demo" / "images")))
+DATA_DIR = Path(os.environ.get("MEIRAI_LENS_FIRST_RUN_DATA", str(ROOT / "bench-out" / "ui-first-run-data")))
 
 
 def check(cond, msg):
@@ -65,8 +65,10 @@ def main():
     time.sleep(0.6)
     c.screenshot(str(ROOT / "docs" / "assets" / "ui-welcome.png"))
     check(
-        "Browse your AI images" in c.eval("document.querySelector('.welcome-title').textContent"),
-        "empty catalog shows the read-only welcome screen with an Add image folder button",
+        c.eval("document.querySelector('.welcome-title').textContent.trim()") == "MeirAI Lens"
+        and c.eval("document.querySelector('.brand-name')?.textContent.trim()") == "MeirAI Lens"
+        and c.eval("!!document.querySelector('.welcome-mark svg')"),
+        "empty catalog shows the MeirAI Lens welcome screen and branding",
     )
     check(c.eval("document.querySelectorAll('.card').length") == 0, "no cards are shown before a folder is added")
 

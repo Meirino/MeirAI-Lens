@@ -2,7 +2,7 @@
 
 Launch the debug build with:
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222
-  AFB_DATA_DIR=<seeded data dir> AFB_NO_AUTOSCAN=1
+  MEIRAI_LENS_DATA_DIR=<seeded data dir> MEIRAI_LENS_NO_AUTOSCAN=1
 
 Then use:
   python scripts/cdp.py eval "document.title"

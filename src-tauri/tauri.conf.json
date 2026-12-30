@@ -1,8 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AI Folder Browser",
-  "version": "0.1.0",
-  "identifier": "com.aifolderbrowser.app",
+  "productName": "MeirAI Lens",
+  "version": "0.2.0",
+  "identifier": "com.meirino.meirailens",
+  "mainBinaryName": "meirai-lens",
   "build": {
     "beforeDevCommand": "npm.cmd run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AI Folder Browser",
+        "title": "MeirAI Lens",
         "width": 1480,
         "height": 940,
         "minWidth": 960,
@@ -28,7 +29,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "shortDescription": "A fast, read-only browser for local AI-generated images",
+    "publisher": "Meirino",
+    "copyright": "Copyright © 2026 Meirino",
+    "shortDescription": "MeirAI Lens — a fast, read-only browser for local AI-generated images",
+    "longDescription": "MeirAI Lens browses multiple folders of AI-generated images, reads embedded generation metadata, and searches prompts and structured fields locally without modifying your files.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

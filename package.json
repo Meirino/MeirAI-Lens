@@ -1,7 +1,7 @@
 {
-  "name": "ai-folder-browser",
+  "name": "meirai-lens",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -9,9 +9,10 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:engine": "cargo test -p afb-engine",
+    "test:engine": "cargo test -p meirai-lens-engine",
     "test:ui": "python scripts/ui_smoke.py",
-    "bench:phase0": "cargo run --release -p afb-engine --bin phase0-bench -- all"
+    "bench:real": "cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- all",
+    "demo:images": "python scripts/make_demo_images.py"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

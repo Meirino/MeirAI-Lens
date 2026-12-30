@@ -15,39 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
-name = "afb-engine"
-version = "0.1.0"
-dependencies = [
- "fast_image_resize",
- "flate2",
- "image",
- "png",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "ai-folder-browser"
-version = "0.1.0"
-dependencies = [
- "afb-engine",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
 ]
 
 [[package]]
@@ -1691,6 +1664,34 @@ dependencies = [
  "log",
  "tendril",
  "web_atoms",
+]
+
+[[package]]
+name = "meirai-lens"
+version = "0.2.0"
+dependencies = [
+ "meirai-lens-engine",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tempfile",
+]
+
+[[package]]
+name = "meirai-lens-engine"
+version = "0.2.0"
+dependencies = [
+ "fast_image_resize",
+ "flate2",
+ "image",
+ "png",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

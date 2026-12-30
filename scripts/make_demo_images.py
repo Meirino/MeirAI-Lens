@@ -4,7 +4,7 @@ and repository UI smoke tests.
 No real collection images are committed or uploaded. All 21 pictures here are
 procedural, non-sensitive illustrations with realistic Automatic1111 or
 ComfyUI metadata embedded in PNG text chunks. Real-data benchmarks are
-separate (`phase0-bench`) and never use this demo library.
+separate (`meirai-lens-bench`) and never use this demo library.
 
 Usage: python scripts/make_demo_images.py
 """

@@ -156,17 +156,17 @@ An initial spike run on a temporary synthetic 500k-row catalog exposed real desi
 
 ### Automated checks
 
-**Committed library smoke ? 33/33 checks passed** (`scripts/ui_smoke.py`, safe synthetic demo library `demo/images/`, 21 procedural PNGs with A1111/ComfyUI metadata):
+**Committed library smoke — 33/33 checks passed** (`scripts/ui_smoke.py`, safe synthetic demo library `demo/images/`, 21 procedural PNGs with A1111/ComfyUI metadata):
 
 - All 21 virtualized cards mounted with all 21 thumbnails loaded via `thumb://`.
-- Sidebar 248px ? 56px; density reflow (193px / 233px / 394px at 1480?940).
-- Bilingual search: `nina accion` matches `ni?a ? acci?n`, `NI?A ACCI?N` matches too; `red fox snow` matches the ComfyUI fox prompt; `faro` and prefix `faro atard` match the lighthouse prompt; chips render correctly.
-- Saved filter save ? clear ? apply ? delete; favorites toggle and Favorites view (`is:favorite`); unfavorite removes the card immediately.
+- Sidebar 248px ↔ 56px; density reflow (193px / 233px / 394px at 1480×940).
+- Bilingual search: `nina accion` matches `niña … acción`, `NIÑA ACCIÓN` matches too; `red fox snow` matches the ComfyUI fox prompt; `faro` and prefix `faro atard` match the lighthouse prompt; chips render correctly.
+- Saved filter save → clear → apply → delete; favorites toggle and Favorites view (`is:favorite`); unfavorite removes the card immediately.
 - Detail overlay on a ComfyUI demo image: 20 metadata rows, preview via `preview://`, complete 109-character prompt copied, raw viewer shows 1,417 characters of embedded graph, Esc closes raw then detail, focus returns to the originating card.
-- Keyboard: ArrowRight roving focus, `F` favorite/unfavorite, Space quick look, clicking the quick-look image opens detail, ArrowRight advances quick look (`2 / 21 ? 3 / 21`), Esc restores focus.
+- Keyboard: ArrowRight roving focus, `F` favorite/unfavorite, Space quick look, clicking the quick-look image opens detail, ArrowRight advances quick look (`2 / 21 → 3 / 21`), Esc restores focus.
 - Clicking a `model` value applies chip `model:"dreamshaperXL_lightningDPMSDE"`; Gallery nav clears the filter.
 
-**Committed first-run smoke ? 8/8 checks passed** (`scripts/ui_first_run_smoke.py`, empty data dir ? welcome ? `add_root` ? scan + thumbnail fill ? gallery):
+**Committed first-run smoke — 8/8 checks passed** (`scripts/ui_first_run_smoke.py`, empty data dir → welcome → `add_root` → scan + thumbnail fill → gallery):
 
 - Welcome screen; no cards before adding.
 - Synthetic demo root registered; 21 images indexed; 21 cards mounted; footer `21 images`; sidebar count `21`.
@@ -174,9 +174,9 @@ An initial spike run on a temporary synthetic 500k-row catalog exposed real desi
 
 **Real-data UI validation during development:** The same WebView flows were exercised locally against the real libraries before screenshots were switched to safe synthetic fixtures:
 
-- Real fast library (1,326 seeded images at smoke time): 33/33 checks, including 24 mounted cards, exact 509-image model query, 989-character prompt copy, 1,928-character raw metadata, quick look `2 / 509 ? 3 / 509`.
+- Real fast library (1,326 seeded images at smoke time): 33/33 checks, including 24 mounted cards, exact 509-image model query, 989-character prompt copy, 1,928-character raw metadata, quick look `2 / 509 → 3 / 509`.
 - First-run flow on the real fast folder: 8/8 checks; source folder unchanged after scan.
-- Cold 22.5k library: initial `22,491 images ? 120 loaded` with 27 mounted cards and all thumbnails loaded; scrolling loaded the second keyset page (`240 loaded`, 37 mounted cards); broad and model filters returned `1,000+ images`; no error state.
+- Cold 22.5k library: initial `22,491 images · 120 loaded` with 27 mounted cards and all thumbnails loaded; scrolling loaded the second keyset page (`240 loaded`, 37 mounted cards); broad and model filters returned `1,000+ images`; no error state.
 
 Screenshots in `docs/assets/` are regenerated from the safe synthetic demo library (`ui-gallery.png`, `ui-gallery-rail.png`, `ui-detail.png`, `ui-raw.png`, `ui-quicklook.png`, `ui-search.png`, `ui-welcome.png`). Real-collection screenshots are intentionally not committed.
 
@@ -207,10 +207,10 @@ cargo test --workspace
 npm.cmd run build
 
 # Real benchmarks (read-only roots; all artifacts under bench-out\phase0)
-cargo run --release -p afb-engine --bin phase0-bench -- all `
+cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- all `
   --root "C:\Users\JJMei\ComfyUI\output" --out bench-out\phase0\fast `
   --label fast-local --thumb-sample all --sweep-n 240 --preview-n 48
-cargo run --release -p afb-engine --bin phase0-bench -- all `
+cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- all `
   --root "J:\Imagenes\AI Slop" --out bench-out\phase0\cold-hdd `
   --label cold-hdd --thumb-sample 1200 --sweep-n 0 --preview-n 48 --workers 12
 python scripts\bench_summary.py bench-out\phase0\fast\results.json
@@ -219,14 +219,25 @@ python scripts\bench_summary.py bench-out\phase0\cold-hdd\results.json
 # UI smokes + synthetic safe screenshots: see README "UI smoke tests (safe synthetic demo data)"
 ```
 
+## Rebrand to MeirAI Lens (v0.2.0)
+
+The Phase 0 app was rebranded and released as **MeirAI Lens v0.2.0**:
+
+- Product name, window title, sidebar/welcome branding, icon set, docs, commands, env vars, and synthetic screenshots updated.
+- Crates/binaries renamed: npm `meirai-lens`, app crate/binary `meirai-lens` (library `meirai_lens_app_lib`), engine `meirai-lens-engine` (library `meirai_lens_engine`), benchmark `meirai-lens-bench` (`crates/engine/src/bin/meirai_lens_bench.rs`), and env vars `MEIRAI_LENS_*`.
+- Bundle identifier changed to `com.meirino.meirailens` with a new lens/M icon set.
+- **Legacy data migration:** when the new default data directory has no catalog yet, startup copies `catalog.sqlite` (+ WAL/SHM if present) and `cache/` from `%LOCALAPPDATA%\com.aifolderbrowser.app`, leaving the legacy directory untouched and skipping WebView state (`EBWebView`). Verified on this machine: 34,959,360-byte legacy catalog + 6,130 cache files migrated; the migrated catalog opened with 11,225 images and the two legacy roots (`output` 1,328 and `ComfyUI` 9,897). Unit tests cover one-time migration, no-overwrite, and no-legacy-catalog behavior.
+- **Tests:** 24 passing (`18` engine unit + `2` adapter fixtures + `2` catalog/FTS migration + `2` legacy app-data migration).
+- **UI smokes after rebrand** (safe synthetic demo): library smoke **33/33** and first-run smoke **8/8**, with screenshots refreshed in `docs/assets/`.
+
 ## Release executable
 
-Built with `npx.cmd tauri build` after the Phase 0 changes (release profile, frontend production bundle embedded; log in `bench-out/tauri-build-release.log`):
+Built with `npx.cmd tauri build` (release profile, frontend production bundle embedded; log in `bench-out/rebrand-release-build.log`):
 
 | Artifact | Size |
 | --- | ---: |
-| `target\release\ai-folder-browser.exe` | 13,175,808 bytes (12.6 MiB) |
-| `target\release\bundle\msi\AI Folder Browser_0.1.0_x64_en-US.msi` | 4.62 MiB |
-| `target\release\bundle\nsis\AI Folder Browser_0.1.0_x64-setup.exe` | 3.29 MiB |
+| `target\release\meirai-lens.exe` | 13,228,544 bytes (12.6 MiB) |
+| `target\release\bundle\msi\MeirAI Lens_0.2.0_x64_en-US.msi` | 4,927,488 bytes (4.70 MiB) |
+| `target\release\bundle\nsis\MeirAI Lens_0.2.0_x64-setup.exe` | 3,488,530 bytes (3.33 MiB) |
 
-The release executable was launched against the seeded real fast library and verified over CDP: window title `AI Folder Browser`, footer `1,326 images · 120 loaded`, 24 mounted cards with all 24 thumbnails loaded through `thumb://`. The release binary was rebuilt after the debug UI smoke runs; the UI smoke scripts were run with the debug build, which embeds the same frontend and engine sources.
+The release executable reports ProductName/FileDescription `MeirAI Lens`, FileVersion/ProductVersion `0.2.0`, CompanyName `Meirino`. It was launched against the seeded safe synthetic demo library and verified over CDP: document title and sidebar brand `MeirAI Lens`, footer `21 images`, 21 mounted cards with all 21 thumbnails loaded through `thumb://`.

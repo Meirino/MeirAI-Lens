@@ -1,4 +1,4 @@
-//! Local-first engine for AI Folder Browser.
+//! Local-first engine for MeirAI Lens.
 //!
 //! The engine has no Tauri or UI dependencies: scanning, metadata adapters,
 //! the SQLite catalog, search, and thumbnail generation can all be tested and

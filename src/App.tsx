@@ -5,7 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { FolderPlus, Images, LoaderCircle, Plus, X } from "lucide-react";
+import { FolderPlus, LoaderCircle, Plus, X } from "lucide-react";
 import {
   api,
   clearImageUrlCaches,
@@ -29,12 +29,13 @@ import { TopBar } from "./components/TopBar";
 import { Gallery } from "./components/Gallery";
 import { DetailOverlay } from "./components/DetailOverlay";
 import { QuickLook } from "./components/QuickLook";
+import { BrandMark } from "./components/BrandMark";
 
 const PAGE_SIZE = 120;
 
 function readSidebarPreference(): boolean {
   try {
-    const stored = localStorage.getItem("afb.sidebarExpanded");
+    const stored = localStorage.getItem("meirai-lens.sidebarExpanded");
     if (stored === "true") return true;
     if (stored === "false") return false;
   } catch {
@@ -45,7 +46,7 @@ function readSidebarPreference(): boolean {
 
 function readDensityPreference(): CardDensity {
   try {
-    const stored = localStorage.getItem("afb.density");
+    const stored = localStorage.getItem("meirai-lens.density");
     if (stored === "small" || stored === "medium" || stored === "large") return stored;
   } catch {
     /* ignore */
@@ -173,7 +174,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem("afb.sidebarExpanded", String(sidebarExpanded));
+      localStorage.setItem("meirai-lens.sidebarExpanded", String(sidebarExpanded));
     } catch {
       /* ignore */
     }
@@ -181,7 +182,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem("afb.density", density);
+      localStorage.setItem("meirai-lens.density", density);
     } catch {
       /* ignore */
     }
@@ -630,12 +631,13 @@ export default function App() {
           {status && roots.length === 0 ? (
             <div className="welcome">
               <div className="welcome-mark" aria-hidden="true">
-                <Images size={34} strokeWidth={1.4} />
+                <BrandMark size={38} />
               </div>
-              <h1 className="welcome-title">Browse your AI images, locally.</h1>
+              <h1 className="welcome-title">MeirAI Lens</h1>
               <p className="welcome-body">
-                Add one or more folders. Prompts, models, seeds and settings are read straight
-                from your files — nothing is uploaded, and your images are never modified.
+                Browse your AI images locally. Add one or more folders and MeirAI Lens reads
+                prompts, models, seeds and settings straight from your files — nothing is
+                uploaded, and your images are never modified.
               </p>
               <button
                 type="button"

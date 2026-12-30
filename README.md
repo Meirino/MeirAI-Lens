@@ -1,8 +1,8 @@
-# AI Folder Browser
+# MeirAI Lens
 
 A fast, local-first, **read-only** desktop browser for AI-generated images. It recursively indexes multiple folders, reads generation metadata straight from each file, and lets you search prompts and structured fields without uploading anything or modifying your images.
 
-This repository contains the completed **Phase 0 validation spike**: a working Rust engine, real-data benchmark harness, and a Tauri 2 UI prototype.
+This repository contains **MeirAI Lens v0.2.0**: the completed Phase 0 validation spike, rebranded and packaged as a Windows desktop app with a Rust engine, real-data benchmark harness, and a Tauri 2 + React UI.
 
 - **Benchmarks** run read-only against real local libraries: `C:\Users\JJMei\ComfyUI\output` (1,325 supported images, 2.07 GB, fast SSD) and `J:\Imagenes\AI Slop` (22,491 supported images, 42.34 GB, cold HDD). No synthetic catalogs are used for benchmark measurements.
 - **Committed screenshots and UI smoke tests** use a safe synthetic demo library (`demo/images/`, 21 procedural illustrations with realistic metadata). No real collection images or screenshots are published in this repository.
@@ -28,7 +28,7 @@ More screenshots: [collapsed navigation rail](docs/assets/ui-gallery-rail.png) �
 - **Detail overlay** with a computed 1600px preview, prompt headline, Copy prompt, View raw (re-read from the original file), copyable metadata rows, clickable filter values, and prev/next navigation.
 - **Quick look** image-only overlay with prefetched neighbours.
 - **Favorites** (`is:favorite`) and **saved filter bookmarks** stored locally in the catalog. Images are never written to.
-- **Real-data benchmark harness** (`phase0-bench`) for cold/warm metadata scans, metadata coverage, worker sweeps, thumbnail/preview throughput and memory, and per-catalog search latency and query plans.
+- **Real-data benchmark harness** (`meirai-lens-bench`) for cold/warm metadata scans, metadata coverage, worker sweeps, thumbnail/preview throughput and memory, and per-catalog search latency and query plans.
 - **Safe demo fixture generator** (`scripts/make_demo_images.py`) producing 21 synthetic illustrations for screenshots and reproducible UI checks.
 
 ### Phase 0 prototype limits
@@ -68,21 +68,29 @@ Useful environment variables for development and testing:
 
 | Variable | Purpose |
 | --- | --- |
-| `AFB_DATA_DIR` | Override the catalog/cache directory (defaults to the app's local data directory). |
-| `AFB_INITIAL_ROOT` | Add a root automatically when the catalog is empty. |
-| `AFB_NO_AUTOSCAN=1` | Skip the automatic startup rescan (useful for seeded test data). |
-| `AFB_THUMB_WORKERS` | Override the thumbnail worker count (default 12, chosen by the Phase 0 sweep). |
+| `MEIRAI_LENS_DATA_DIR` | Override the catalog/cache directory (defaults to the app's local data directory). |
+| `MEIRAI_LENS_INITIAL_ROOT` | Add a root automatically when the catalog is empty. |
+| `MEIRAI_LENS_NO_AUTOSCAN=1` | Skip the automatic startup rescan (useful for seeded test data). |
+| `MEIRAI_LENS_THUMB_WORKERS` | Override the thumbnail worker count (default 12, chosen by the Phase 0 sweep). |
 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` | Enable CDP for the automated UI smoke tests. |
 
 The catalog and thumbnail cache are stored outside image folders. Nothing inside a selected root is ever opened for writing.
 
+### MeirAI Lens rebrand (v0.2.0)
+
+- Product name, window title, sidebar/welcome branding, icon set, documentation, and synthetic screenshots are **MeirAI Lens**.
+- Rust crates/packages and binaries are renamed: npm `meirai-lens`, app crate/binary `meirai-lens` (library `meirai_lens_app_lib`), engine `meirai-lens-engine` (library `meirai_lens_engine`), benchmark binary `meirai-lens-bench`.
+- The Tauri bundle identifier changed from `com.aifolderbrowser.app` to `com.meirino.meirailens`. On first launch with the new default data directory, MeirAI Lens copies an existing legacy `catalog.sqlite` and `cache/` from `%LOCALAPPDATA%\com.aifolderbrowser.app` when the new catalog does not exist. The legacy directory is left untouched as a backup; WebView state (`EBWebView`) is not copied.
+- Environment variables use the `MEIRAI_LENS_*` prefix (old `AFB_*` names are no longer read).
+- Because the installer identity changed, uninstall any pre-rebrand 0.1.0 dev build before installing 0.2.0.
+
 ### Built executable
 
-`npx.cmd tauri build` produces:
+`npx.cmd tauri build` produces (v0.2.0):
 
-- `target\release\ai-folder-browser.exe` — release executable (~12.6 MiB)
-- `target\release\bundle\msi\AI Folder Browser_0.1.0_x64_en-US.msi` — MSI installer (~4.6 MiB)
-- `target\release\bundle\nsis\AI Folder Browser_0.1.0_x64-setup.exe` — NSIS installer (~3.3 MiB)
+- `target\release\meirai-lens.exe` — release executable
+- `target\release\bundle\msi\MeirAI Lens_0.2.0_x64_en-US.msi` — MSI installer (~4.7 MiB)
+- `target\release\bundle\nsis\MeirAI Lens_0.2.0_x64-setup.exe` — NSIS installer (~3.3 MiB)
 
 See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evidence and measured benchmark results.
 
@@ -92,22 +100,22 @@ See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evi
 | --- | --- |
 | `npm.cmd run build` | Type-check the frontend and build the production bundle. |
 | `npm.cmd run tauri dev` | Run the desktop prototype with Vite. |
-| `npx.cmd tauri build --no-bundle` | Build the release executable at `target\release\ai-folder-browser.exe`. |
+| `npx.cmd tauri build --no-bundle` | Build the release executable at `target\release\meirai-lens.exe`. |
 | `npx.cmd tauri build` | Build the release executable and Windows installers (NSIS/MSI). |
-| `npx.cmd tauri build --debug --no-bundle` | Build the debug executable at `target\debug\ai-folder-browser.exe`. |
-| `cargo test --workspace` | 22 engine tests: metadata adapters, search/FTS planner, thumbnails, catalog persistence, read-only invariant, and v1?v2 FTS migration; plus app compile checks. |
-| `cargo run --release -p afb-engine --bin phase0-bench -- seed-app --root <dir> --data-dir <dir> --workers 12` | Read-only scan of a real folder into a catalog + thumbnail cache. |
+| `npx.cmd tauri build --debug --no-bundle` | Build the debug executable at `target\debug\meirai-lens.exe`. |
+| `cargo test --workspace` | 24 tests: 18 engine unit, 2 adapter-fixture, 2 catalog/FTS-migration, and 2 legacy app-data migration tests; plus app compile checks. |
+| `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- seed-app --root <dir> --data-dir <dir> --workers 12` | Read-only scan of a real folder into a catalog + thumbnail cache. |
 
 ### Phase 0 real-data benchmarks
 
 ```powershell
 # 1. Fast local library (SSD): full suite
-cargo run --release -p afb-engine --bin phase0-bench -- all `
+cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- all `
   --root "C:\Users\JJMei\ComfyUI\output" --out bench-out\phase0\fast `
   --label fast-local --thumb-sample all --sweep-n 240 --preview-n 48
 
 # 2. Cold HDD library: full metadata scan + 1,200-image thumbnail sample + search
-cargo run --release -p afb-engine --bin phase0-bench -- all `
+cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- all `
   --root "J:\Imagenes\AI Slop" --out bench-out\phase0\cold-hdd `
   --label cold-hdd --thumb-sample 1200 --sweep-n 0 --preview-n 48 --workers 12
 
@@ -123,29 +131,29 @@ The benchmark opens the source folders read-only and writes everything under `be
 Prerequisites: `python -m pip install -r requirements-dev.txt` (Pillow for the demo generator, websocket-client for `scripts/cdp.py`).
 
 ```powershell
-cargo build --release -p afb-engine --bin phase0-bench
+cargo build --release -p meirai-lens-engine --bin meirai-lens-bench
 python scripts\make_demo_images.py
 npx.cmd tauri build --debug --no-bundle
 
 # --- Library smoke (33 checks, screenshots written to docs\assets) ---
 Remove-Item -Recurse -Force bench-out\demo-smoke-data -ErrorAction SilentlyContinue
-.\target\release\phase0-bench.exe seed-app --root "$PWD\demo\images" --data-dir bench-out\demo-smoke-data --workers 6
-$env:AFB_DATA_DIR = "$PWD\bench-out\demo-smoke-data"
-$env:AFB_NO_AUTOSCAN = "1"
+.\target\release\meirai-lens-bench.exe seed-app --root "$PWD\demo\images" --data-dir bench-out\demo-smoke-data --workers 6
+$env:MEIRAI_LENS_DATA_DIR = "$PWD\bench-out\demo-smoke-data"
+$env:MEIRAI_LENS_NO_AUTOSCAN = "1"
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
-Start-Process .\target\debug\ai-folder-browser.exe
+Start-Process .\target\debug\meirai-lens.exe
 Start-Sleep -Seconds 4
 python scripts\ui_smoke.py
-Stop-Process -Name ai-folder-browser -ErrorAction SilentlyContinue
+Stop-Process -Name meirai-lens -ErrorAction SilentlyContinue
 
 # --- First-run smoke (welcome -> add_root -> scan -> gallery) ---
 Remove-Item -Recurse -Force bench-out\ui-first-run-data -ErrorAction SilentlyContinue
-$env:AFB_DATA_DIR = "$PWD\bench-out\ui-first-run-data"
-$env:AFB_NO_AUTOSCAN = "1"
-Start-Process .\target\debug\ai-folder-browser.exe
+$env:MEIRAI_LENS_DATA_DIR = "$PWD\bench-out\ui-first-run-data"
+$env:MEIRAI_LENS_NO_AUTOSCAN = "1"
+Start-Process .\target\debug\meirai-lens.exe
 Start-Sleep -Seconds 4
 python scripts\ui_first_run_smoke.py
-Stop-Process -Name ai-folder-browser -ErrorAction SilentlyContinue
+Stop-Process -Name meirai-lens -ErrorAction SilentlyContinue
 ```
 
 `demo/images/` is regenerated deterministically by `scripts/make_demo_images.py`. During Phase 0 development the same UI flows were also exercised locally against the real fast library (1,326 images) and the cold 22.5k library; those real screenshots are intentionally not committed. `scripts/cdp.py` is a small Chrome DevTools Protocol helper for ad-hoc UI checks.
@@ -159,7 +167,7 @@ crates/engine/              Rust engine (no UI dependencies)
   src/index.rs              Recursive scan/reconciliation, raw metadata on demand
   src/search.rs             Safe query parser + FTS5/SQL compiler and planner
   src/thumbs.rs             Resize/encode cache + priority worker service
-  src/bin/phase0_bench.rs   Real-data Phase 0 benchmark harness
+  src/bin/meirai_lens_bench.rs   Real-data benchmark harness
   tests/adapters.rs         Synthetic fixture coverage + read-only invariant
   tests/catalog.rs          Offline/restore persistence + v1→v2 FTS migration tests
 src-tauri/                  Thin Tauri 2 shell: commands, scan lifecycle, URI protocols

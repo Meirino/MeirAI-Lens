@@ -1,10 +1,10 @@
 //! Phase 0 benchmark harness (real data only).
 //!
 //! Usage:
-//!   phase0-bench all --root <dir> --out <dir> [--label <name>]
+//!   meirai-lens-bench all --root <dir> --out <dir> [--label <name>]
 //!       [--thumb-sample all|N] [--sweep-n 240|0] [--preview-n 48] [--workers N]
 //!       [--skip-thumbs]
-//!   phase0-bench seed-app --root <dir> --data-dir <dir> [--workers 12] [--no-thumbs]
+//!   meirai-lens-bench seed-app --root <dir> --data-dir <dir> [--workers 12] [--no-thumbs]
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -12,13 +12,13 @@
 //! Every artifact (catalog, caches, results JSON) is written beneath `--out`
 //! or `--data-dir`. No synthetic catalogs or generated images are used.
 
-use afb_engine::db::{add_root, list_roots, now_ms, open_catalog, open_reader};
-use afb_engine::index::{enqueue_background_thumbs, scan_root};
-use afb_engine::metadata::PARSER_VERSION;
-use afb_engine::model::{SearchRequest, SortKey, PREVIEW_SPEC, THUMB_SPEC};
-use afb_engine::search::{explain_search, search_images, sqlite_version};
-use afb_engine::sys::process_memory_bytes;
-use afb_engine::thumbs::{ThumbService, PREVIEW_EDGE, THUMB_EDGE};
+use meirai_lens_engine::db::{add_root, list_roots, now_ms, open_catalog, open_reader};
+use meirai_lens_engine::index::{enqueue_background_thumbs, scan_root};
+use meirai_lens_engine::metadata::PARSER_VERSION;
+use meirai_lens_engine::model::{SearchRequest, SortKey, PREVIEW_SPEC, THUMB_SPEC};
+use meirai_lens_engine::search::{explain_search, search_images, sqlite_version};
+use meirai_lens_engine::sys::process_memory_bytes;
+use meirai_lens_engine::thumbs::{ThumbService, PREVIEW_EDGE, THUMB_EDGE};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::fs;
@@ -626,7 +626,7 @@ fn run_real_search_bench(conn: &Connection, db_bytes: u64, total_rows: i64) -> V
         "rows": total_rows,
         "dbBytes": db_bytes,
         "dbMb": round1(mb(db_bytes)),
-        "resultCountCap": afb_engine::search::RESULT_COUNT_CAP,
+        "resultCountCap": meirai_lens_engine::search::RESULT_COUNT_CAP,
         "cases": cases,
         "explain": plans,
         "caseFolding": fold,
@@ -677,7 +677,7 @@ fn seed_app(root: &str, data_dir: &Path, workers: usize, with_thumbs: bool) -> R
         let (pending, completed, failed) = thumbs.stats();
         eprintln!("thumbnails: pending={pending} completed={completed} failed={failed}");
     }
-    let total = afb_engine::db::total_images(&conn).map_err(|e| e.to_string())?;
+    let total = meirai_lens_engine::db::total_images(&conn).map_err(|e| e.to_string())?;
     eprintln!(
         "app data seeded at {}: {} images in {:.1}s",
         data_dir.display(),
@@ -695,7 +695,7 @@ fn parse_args() -> (String, Vec<(String, String)>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: phase0-bench <all|seed-app> --root <dir> [--out <dir>] [--data-dir <dir>] [options]"
+            "usage: meirai-lens-bench <all|seed-app> --root <dir> [--out <dir>] [--data-dir <dir>] [options]"
         );
         std::process::exit(2);
     }
@@ -799,7 +799,7 @@ fn main() {
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); ANALYZE; PRAGMA optimize;");
     let real_db_bytes = db_file_size(&real_db);
     let coverage = metadata_coverage(&conn);
-    let total_rows: i64 = afb_engine::db::total_images(&conn).unwrap_or(0);
+    let total_rows: i64 = meirai_lens_engine::db::total_images(&conn).unwrap_or(0);
     let mem_after_meta = mem_json();
     eprintln!(
         "metadata scan: {} files, {} indexed, {} unchanged, {} errors in {:.2}s ({:.2} ms/file), catalog {:.1} MB, total rows {}",

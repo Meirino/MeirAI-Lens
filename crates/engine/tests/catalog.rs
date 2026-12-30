@@ -1,12 +1,12 @@
 //! Catalog persistence guarantees for user-created state (favorites, saved
 //! filters, settings) across rescans and temporarily missing files.
 
-use afb_engine::db::{
+use meirai_lens_engine::db::{
     add_root, favorite_count, list_saved_filters, load_settings, open_catalog, save_filter,
     set_favorite, store_setting, total_images,
 };
-use afb_engine::index::{get_image_detail, scan_root};
-use afb_engine::model::SortKey;
+use meirai_lens_engine::index::{get_image_detail, scan_root};
+use meirai_lens_engine::model::SortKey;
 use std::fs;
 use std::path::Path;
 
@@ -84,8 +84,8 @@ fn favorites_filters_and_settings_survive_offline_and_restore() {
 
 #[test]
 fn schema_v1_catalog_migrates_to_fts_prefix_index_without_losing_rows() {
-    use afb_engine::model::SearchRequest;
-    use afb_engine::search::search_images;
+    use meirai_lens_engine::model::SearchRequest;
+    use meirai_lens_engine::search::search_images;
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.sqlite");
@@ -129,7 +129,10 @@ fn schema_v1_catalog_migrates_to_fts_prefix_index_without_losing_rows() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(fts_sql.contains("prefix='2 3'"), "unexpected FTS DDL: {fts_sql}");
+    assert!(
+        fts_sql.contains("prefix='2 3'"),
+        "unexpected FTS DDL: {fts_sql}"
+    );
     let resp = search_images(
         &conn,
         &SearchRequest {

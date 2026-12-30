@@ -1,9 +1,9 @@
 //! Synthetic fixture coverage for each Phase 0 metadata adapter, plus the
 //! read-only boundary check for scanning.
 
-use afb_engine::db::{add_root, open_catalog};
-use afb_engine::index::scan_root;
-use afb_engine::metadata::{extract_metadata, inspect_file};
+use meirai_lens_engine::db::{add_root, open_catalog};
+use meirai_lens_engine::index::scan_root;
+use meirai_lens_engine::metadata::{extract_metadata, inspect_file};
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;

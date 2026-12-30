@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { LibraryStatus, SavedFilter, ViewMode } from "../types";
 import { basename } from "../lib/format";
+import { BrandMark } from "./BrandMark";
 
 interface Props {
   expanded: boolean;
@@ -50,11 +51,11 @@ export function Sidebar({
       className={`sidebar${expanded ? " is-expanded" : ""}`}
       aria-label="Library navigation"
     >
-      <div className="brand" title="AI Folder Browser">
+      <div className="brand" title="MeirAI Lens">
         <div className="brand-mark" aria-hidden="true">
-          <Images size={20} strokeWidth={1.7} />
+          <BrandMark size={21} />
         </div>
-        {expanded && <div className="brand-name">AI Folder Browser</div>}
+        {expanded && <div className="brand-name">MeirAI Lens</div>}
       </div>
 
       <nav className="side-nav" aria-label="Views">

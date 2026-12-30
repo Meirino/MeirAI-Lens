@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    afb_app_lib::run()
+    meirai_lens_app_lib::run()
 }

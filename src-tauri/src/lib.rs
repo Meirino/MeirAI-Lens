@@ -1,23 +1,23 @@
-//! Tauri shell for AI Folder Browser.
+//! Tauri shell for MeirAI Lens.
 //!
 //! This crate stays thin: it owns the app-data paths, background scan
 //! lifecycle, cache-scoped URI protocols, and commands that forward to the
-//! portable `afb-engine` crate.
+//! portable `meirai-lens-engine` crate.
 
-use afb_engine::db::{
+use meirai_lens_engine::db::{
     self, add_root as db_add_root, favorite_count, list_roots, list_saved_filters, load_settings,
     open_catalog, open_reader, remove_root, save_filter, set_favorite, set_root_online,
     store_setting, total_images,
 };
-use afb_engine::index::{
+use meirai_lens_engine::index::{
     enqueue_background_thumbs, get_image_detail, image_source, read_raw_metadata, scan_root,
 };
-use afb_engine::model::{
+use meirai_lens_engine::model::{
     AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RootInfo, SavedFilter,
     ScanStatus, SearchRequest, SearchResponse, SortKey,
 };
-use afb_engine::search::{search_images as engine_search_images, SearchError};
-use afb_engine::thumbs::ThumbService;
+use meirai_lens_engine::search::{search_images as engine_search_images, SearchError};
+use meirai_lens_engine::thumbs::ThumbService;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,26 +37,108 @@ struct AppState {
     scan: Arc<ScanController>,
 }
 
-fn data_dir_from_handle(app: &tauri::AppHandle) -> PathBuf {
-    if let Ok(dir) = std::env::var("AFB_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+/// Bundle identifier used before the MeirAI Lens rebrand. Kept here only for
+/// the one-time app-data migration and its tests.
+const LEGACY_BUNDLE_IDENTIFIER: &str = "com.aifolderbrowser.app";
+
+fn env_data_dir_override() -> Option<PathBuf> {
+    let dir = std::env::var_os("MEIRAI_LENS_DATA_DIR")?;
+    if dir.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dir))
     }
-    app.path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("ai-folder-browser"))
+}
+
+fn data_dir_from_handle(app: &tauri::AppHandle) -> PathBuf {
+    env_data_dir_override().unwrap_or_else(|| {
+        app.path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("meirai-lens"))
+    })
 }
 
 fn data_dir_from_app(app: &tauri::App) -> PathBuf {
-    if let Ok(dir) = std::env::var("AFB_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
+    env_data_dir_override().unwrap_or_else(|| {
+        app.path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("meirai-lens"))
+    })
+}
+
+/// Location the pre-rebrand app used for its catalog/cache. Returns `None`
+/// when the platform base directory cannot be determined.
+fn legacy_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|base| base.join(LEGACY_BUNDLE_IDENTIFIER))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join(LEGACY_BUNDLE_IDENTIFIER)
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .map(|base| base.join(LEGACY_BUNDLE_IDENTIFIER))
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target)?;
         }
     }
-    app.path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("ai-folder-browser"))
+    Ok(())
+}
+
+/// Copy the legacy catalog + cache into the new bundle's data directory when
+/// the new catalog does not exist yet and the legacy catalog does. The legacy
+/// directory is left untouched as a backup. Returns `true` when a migration
+/// happened.
+fn migrate_legacy_app_data(new_dir: &Path, legacy_dir: &Path) -> Result<bool, String> {
+    if new_dir.join("catalog.sqlite").exists() {
+        return Ok(false);
+    }
+    if !legacy_dir.join("catalog.sqlite").is_file() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(new_dir)
+        .map_err(|e| format!("could not create new app-data directory: {e}"))?;
+    // Only migrate our own catalog + image cache. WebView browser state
+    // (EBWebView), logs, and other runtime files are left alone.
+    for name in ["catalog.sqlite", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
+        let src = legacy_dir.join(name);
+        if src.is_file() {
+            std::fs::copy(&src, new_dir.join(name))
+                .map_err(|e| format!("could not copy legacy {name}: {e}"))?;
+        }
+    }
+    let legacy_cache = legacy_dir.join("cache");
+    if legacy_cache.is_dir() {
+        copy_dir_recursive(&legacy_cache, &new_dir.join("cache"))
+            .map_err(|e| format!("could not copy legacy cache: {e}"))?;
+    }
+    Ok(new_dir.join("catalog.sqlite").is_file())
 }
 
 fn normalize_root(input: &str) -> String {
@@ -72,7 +154,7 @@ fn normalize_root(input: &str) -> String {
 }
 
 fn thumb_workers() -> usize {
-    std::env::var("AFB_THUMB_WORKERS")
+    std::env::var("MEIRAI_LENS_THUMB_WORKERS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=16).contains(n))
@@ -256,7 +338,7 @@ fn library_status(state: State<'_, AppState>) -> Result<LibraryStatus, String> {
         scan,
         total_images: total,
         favorite_count: favs,
-        parser_version: afb_engine::metadata::PARSER_VERSION,
+        parser_version: meirai_lens_engine::metadata::PARSER_VERSION,
         db_path: state.db_path.to_string_lossy().to_string(),
         cache_dir: state.cache_dir.to_string_lossy().to_string(),
     })
@@ -627,6 +709,21 @@ pub fn run() {
         })
         .setup(|app| {
             let data_dir = data_dir_from_app(app);
+            // One-time legacy → MeirAI Lens data migration. Only applies to
+            // the default bundle directory (not explicit env overrides).
+            if env_data_dir_override().is_none() {
+                if let Some(legacy_dir) = legacy_data_dir() {
+                    match migrate_legacy_app_data(&data_dir, &legacy_dir) {
+                        Ok(true) => eprintln!(
+                            "MeirAI Lens: migrated legacy app data from {} to {}",
+                            legacy_dir.display(),
+                            data_dir.display()
+                        ),
+                        Ok(false) => {}
+                        Err(err) => eprintln!("MeirAI Lens: legacy data migration skipped: {err}"),
+                    }
+                }
+            }
             let db_path = data_dir.join("catalog.sqlite");
             let cache_dir = data_dir.join("cache");
             std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
@@ -634,7 +731,7 @@ pub fn run() {
 
             // Dev / test convenience: seed an initial root if the catalog is
             // empty. Normal use adds folders through the folder picker.
-            let initial_root = std::env::var("AFB_INITIAL_ROOT").ok();
+            let initial_root = std::env::var("MEIRAI_LENS_INITIAL_ROOT").ok();
             if let Some(root) = initial_root.as_deref() {
                 let root = normalize_root(root);
                 if Path::new(&root).is_dir() {
@@ -666,7 +763,7 @@ pub fn run() {
             };
             app.manage(state);
 
-            let no_autoscan = std::env::var("AFB_NO_AUTOSCAN").ok().as_deref() == Some("1");
+            let no_autoscan = std::env::var("MEIRAI_LENS_NO_AUTOSCAN").ok().as_deref() == Some("1");
             if !roots.is_empty() && !no_autoscan {
                 trigger_scan(db_path, thumbs, scan);
             }
@@ -692,5 +789,54 @@ pub fn run() {
             save_setting_cmd,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running AI Folder Browser");
+        .expect("error while running MeirAI Lens");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_app_data_once_and_never_overwrites_new_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join(LEGACY_BUNDLE_IDENTIFIER);
+        let new_dir = tmp.path().join("com.meirino.meirailens");
+        std::fs::create_dir_all(legacy.join("cache").join("thumbs")).unwrap();
+        std::fs::write(legacy.join("catalog.sqlite"), b"legacy-catalog").unwrap();
+        std::fs::write(legacy.join("cache").join("thumbs").join("a.jpg"), b"thumb").unwrap();
+        std::fs::create_dir_all(legacy.join("EBWebView")).unwrap();
+        std::fs::write(legacy.join("EBWebView").join("state.bin"), b"webview").unwrap();
+
+        // First run with the new bundle identifier copies catalog + cache.
+        assert!(migrate_legacy_app_data(&new_dir, &legacy).unwrap());
+        assert!(!new_dir.join("EBWebView").exists());
+        assert_eq!(
+            std::fs::read(new_dir.join("catalog.sqlite")).unwrap(),
+            b"legacy-catalog"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("cache").join("thumbs").join("a.jpg")).unwrap(),
+            b"thumb"
+        );
+        // Legacy copy is kept as a backup.
+        assert!(legacy.join("catalog.sqlite").is_file());
+
+        // A second run must not touch the already-migrated new catalog.
+        std::fs::write(new_dir.join("catalog.sqlite"), b"new-catalog").unwrap();
+        assert!(!migrate_legacy_app_data(&new_dir, &legacy).unwrap());
+        assert_eq!(
+            std::fs::read(new_dir.join("catalog.sqlite")).unwrap(),
+            b"new-catalog"
+        );
+    }
+
+    #[test]
+    fn legacy_migration_is_a_no_op_without_a_legacy_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join(LEGACY_BUNDLE_IDENTIFIER);
+        let new_dir = tmp.path().join("com.meirino.meirailens");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert!(!migrate_legacy_app_data(&new_dir, &legacy).unwrap());
+        assert!(!new_dir.join("catalog.sqlite").exists());
+    }
 }
