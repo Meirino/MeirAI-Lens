@@ -116,12 +116,22 @@ fn schema_v1_catalog_migrates_to_fts_prefix_index_without_losing_rows() {
     }
 
     // Re-opening runs the v1 → v2 migration: FTS is recreated with prefix='2 3'
-    // and rebuilt; image rows, favorites, filters and settings are untouched.
+    // and rebuilt, generator columns/index are added in place; image rows,
+    // favorites, filters and settings are untouched.
     let conn = open_catalog(&db).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
+    let generator_cols: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('images')
+             WHERE name IN ('generator','generator_confidence','generator_evidence')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(generator_cols, 3);
     let fts_sql: String = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE name='images_fts'",

@@ -11,7 +11,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-pub const PARSER_VERSION: u32 = 1;
+/// v2: generator-origin classification (M1-03/M1-04) is stored in the catalog
+/// columns added by schema v3. Bumping this version makes the next scan
+/// backfill generator fields for existing rows (metadata only).
+pub const PARSER_VERSION: u32 = 2;
 
 const MAX_TEXT_BLOCK: usize = 16 * 1024 * 1024;
 const MAX_DECOMPRESSED: usize = 32 * 1024 * 1024;

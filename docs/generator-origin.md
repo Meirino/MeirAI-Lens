@@ -80,3 +80,29 @@ Run locally:
 cargo test -p meirai-lens-engine --test generator_origin
 cargo test --workspace
 ```
+
+## Catalog storage, migration and backfill (M1-04)
+
+- **Schema v3** adds three columns to `images`:
+  `generator TEXT NOT NULL DEFAULT 'unknown'`,
+  `generator_confidence TEXT NOT NULL DEFAULT 'none'`,
+  `generator_evidence TEXT NOT NULL DEFAULT ''`, plus the index
+  `idx_images_generator ON images(generator)`. Generator fields are not added to FTS5.
+- **v2→v3 migration** is in place: existing catalogs get the columns via
+  `ALTER TABLE ... ADD COLUMN` (idempotent `pragma_table_info` check), then the
+  normal schema batch creates the index. Rows, IDs, FTS5 prefix definition
+  (`prefix='2 3'`), triggers, favorites, saved filters and settings are untouched.
+  v1→v3 additionally rebuilds FTS as before.
+- **Backfill** is driven by `PARSER_VERSION` (now `2`): on the next scan, rows
+  with an older parser version are re-indexed from file headers, and the
+  classifier result is written to the three generator columns. Only metadata is
+  re-read — thumbnail/preview cache keys depend on `(id, size, mtime, spec)` and
+  stay identical, so no thumbnails are regenerated or deleted.
+- Existing rows that have not been backfilled yet (for example offline roots)
+  keep the safe defaults `unknown` / `none` / `''` until they are scanned.
+
+Coverage: `crates/engine/tests/schema_v3_migration.rs` builds real legacy v2
+catalogs (old table without generator columns, FTS prefix index and triggers,
+favorites, saved filters, settings, thumbnail/preview cache files) and verifies
+migration, FTS integrity/prefix search, backfill values, preserved IDs/user
+data, and untouched cache keys and bytes.

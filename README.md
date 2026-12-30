@@ -103,7 +103,7 @@ See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evi
 | `npx.cmd tauri build --no-bundle` | Build the release executable at `target\release\meirai-lens.exe`. |
 | `npx.cmd tauri build` | Build the release executable and Windows installers (NSIS/MSI). |
 | `npx.cmd tauri build --debug --no-bundle` | Build the debug executable at `target\debug\meirai-lens.exe`. |
-| `cargo test --workspace` | 42 tests: 19 engine unit, 2 adapter-fixture, 2 catalog/FTS-migration, 7 generator-metadata container fixtures, 10 generator-origin classifier tests, and 2 legacy app-data migration tests; plus app compile checks. |
+| `cargo test --workspace` | 45 tests: 19 engine unit, 2 adapter-fixture, 2 catalog/FTS-migration, 7 generator-metadata container fixtures, 10 generator-origin classifier tests, 3 schema-v3-migration/backfill tests, and 2 legacy app-data migration tests; plus app compile checks. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- seed-app --root <dir> --data-dir <dir> --workers 12` | Read-only scan of a real folder into a catalog + thumbnail cache. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- queue-build --db <catalog.sqlite> --cache <dir> --workers 1` | Measure startup thumbnail-queue rebuild time for an existing catalog (fresh vs cached). |
 

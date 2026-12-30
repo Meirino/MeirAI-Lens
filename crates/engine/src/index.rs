@@ -6,6 +6,7 @@
 //! root, which keeps favorites and offline roots intact.
 
 use crate::db::now_ms;
+use crate::generator::classify_generator;
 use crate::metadata::{extract_metadata, inspect_file, ImageFormat, PARSER_VERSION};
 use crate::model::{
     ImageCard, ImageDetail, MetaPair, RawBlockInfo, RawMetadataResponse, ScanStatus,
@@ -354,15 +355,17 @@ fn index_one(
         .and_then(|s| s.trim().parse::<i64>().ok());
     let extra = metadata.searchable_extra_text();
     let extra_json = serde_json::to_string(&metadata.extras).unwrap_or_else(|_| "[]".into());
+    let classification = classify_generator(&metadata, &blocks);
 
     let id: i64 = conn.query_row(
         "INSERT INTO images(
             root_id, rel_path, filename, folder, ext, format, size_bytes, mtime_ns, created_ns,
             width, height, source, metadata_state, parser_version, indexed_at, missing, raw_blocks,
             prompt, negative, model, model_hash, vae, sampler, scheduler, steps, cfg_scale,
-            seed_text, seed_num, clip_skip, extra, extra_json)
+            seed_text, seed_num, clip_skip, extra, extra_json,
+            generator, generator_confidence, generator_evidence)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16,
-                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
          ON CONFLICT(root_id, rel_path) DO UPDATE SET
             filename=excluded.filename, folder=excluded.folder, ext=excluded.ext, format=excluded.format,
             size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, created_ns=excluded.created_ns,
@@ -373,7 +376,9 @@ fn index_one(
             model_hash=excluded.model_hash, vae=excluded.vae, sampler=excluded.sampler,
             scheduler=excluded.scheduler, steps=excluded.steps, cfg_scale=excluded.cfg_scale,
             seed_text=excluded.seed_text, seed_num=excluded.seed_num, clip_skip=excluded.clip_skip,
-            extra=excluded.extra, extra_json=excluded.extra_json
+            extra=excluded.extra, extra_json=excluded.extra_json,
+            generator=excluded.generator, generator_confidence=excluded.generator_confidence,
+            generator_evidence=excluded.generator_evidence
          RETURNING id",
         params![
             root_id,
@@ -406,6 +411,9 @@ fn index_one(
             metadata.clip_skip,
             extra,
             extra_json,
+            classification.generator.as_str(),
+            classification.confidence.as_str(),
+            classification.evidence,
         ],
         |r| r.get(0),
     )?;
