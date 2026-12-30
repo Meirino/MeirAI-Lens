@@ -332,25 +332,24 @@ fn stale_parser_backfill_resumes_and_never_touches_thumbnail_cache() {
         && r.0 <= 5
         && (r.4.as_str(), r.5.as_str(), r.6.as_str()) == ("ok", "automatic1111", "strong")));
     assert!(current.iter().all(|r| r.1.starts_with("img")));
-    let prompts: Vec<(i64, String)> = {
+    let prompts: std::collections::HashMap<String, String> = {
         let mut stmt = conn
-            .prepare("SELECT id, prompt FROM images ORDER BY id")
+            .prepare("SELECT filename, prompt FROM images ORDER BY filename")
             .unwrap();
         let mapped = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
             .unwrap();
         mapped.map(|r| r.unwrap()).collect()
     };
-    assert_eq!(
-        prompts,
-        vec![
-            (1, "prompt 0".to_string()),
-            (2, "prompt 1".to_string()),
-            (3, "prompt 2".to_string()),
-            (4, "prompt 3".to_string()),
-            (5, "prompt 4".to_string()),
-        ]
-    );
+    // IDs/creation order can differ across filesystems; two-phase backfill must
+    // preserve each file's parsed prompt/meta association.
+    for i in 0..5 {
+        let expected = format!("prompt {i}");
+        assert_eq!(
+            prompts.get(&format!("img{i}.png")).map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
     let parser_versions: Vec<i64> = {
         let mut stmt = conn
             .prepare("SELECT parser_version FROM images ORDER BY id")
