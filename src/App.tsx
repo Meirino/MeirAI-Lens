@@ -96,6 +96,7 @@ export default function App() {
   const [toast, setToast] = useState<{ message: string; kind: "ok" | "error" } | null>(null);
 
   const statusRef = useRef<LibraryStatus | null>(null);
+  const startupReadyRef = useRef(false);
   const lastReloadRef = useRef({ time: 0, indexed: -1 });
   const loadSeqRef = useRef(0);
   const toastTimerRef = useRef(0);
@@ -246,6 +247,31 @@ export default function App() {
   useEffect(() => {
     void loadFirstPage();
   }, [loadFirstPage, dataVersion]);
+
+  // M1-09 catalog-first startup: the first catalog frame is already painted
+  // (loading became false and the gallery/welcome screen is on screen). Signal
+  // readiness after the next animation frame so the backend can begin its
+  // non-blocking background incremental scan.
+  useEffect(() => {
+    if (loading || startupReadyRef.current) return;
+    let cancelled = false;
+    const raf = window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        if (cancelled || startupReadyRef.current) return;
+        startupReadyRef.current = true;
+        void api
+          .startupReady()
+          .then(() => refreshStatusNow())
+          .catch(() => {
+            /* scan startup is non-fatal; user can still Rescan manually */
+          });
+      }, 0);
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf);
+    };
+  }, [loading, refreshStatusNow]);
 
   const loadMore = useCallback(async () => {
     if (loading || loadingMore || !hasMore || !cursor) return;

@@ -13,6 +13,7 @@ import type {
 
 export const api = {
   status: () => invoke<LibraryStatus>("library_status"),
+  startupReady: () => invoke<boolean>("startup_ready"),
   addRoot: (path: string) => invoke<RootInfo>("add_root", { path }),
   removeRoot: (id: number) => invoke<void>("remove_root_cmd", { id }),
   rescan: () => invoke<boolean>("rescan"),

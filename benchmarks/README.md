@@ -30,7 +30,7 @@ Every row has the same columns. Leave a field blank when that metric was not mea
 | `app_version` | `Cargo.toml` / package version used for the run |
 | `parser_version` | `PARSER_VERSION` in `crates/engine/src/metadata.rs` |
 | `label` | Benchmark `--label` or descriptive run label |
-| `kind` | `all`, `seed-app`, `queue-build`, or `tti` |
+| `kind` | `all`, `seed-app`, `scan-sweep`, `queue-build`, or `tti` (`scan-sweep` is a fresh `seed-app --no-thumbs --scan-workers N` metadata scan used for worker-count comparison) |
 | `library` | `fast_ssd` or `cold_hdd` |
 | `disk` | `ssd` or `hdd` |
 | `image_count` | Supported images seen by the run |

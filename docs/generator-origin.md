@@ -97,11 +97,13 @@ cargo test --workspace
   v1→v3 additionally rebuilds FTS as before.
 - **Backfill** is driven by `PARSER_VERSION` (now `3`; v2 introduced generator
   classification and v3 applies the C2PA vendor-matching fix from the M1-06
-  real-library audit): on the next scan, rows
-  with an older parser version are re-indexed from file headers, and the
-  classifier result is written to the three generator columns. Only metadata is
-  re-read — thumbnail/preview cache keys depend on `(id, size, mtime, spec)` and
-  stay identical, so no thumbnails are regenerated or deleted.
+  real-library audit). Since M1-08 the fast scan leaves rows with an older
+  parser version (and unchanged fingerprint) alone, and the low-priority
+  background pass `index::backfill_stale_metadata` re-reads only headers and
+  updates those rows in place in small committed batches. An interrupted pass
+  resumes on the next launch. Only metadata is re-read — thumbnail/preview
+  cache keys depend on `(id, size, mtime, spec)` and stay identical, so no
+  thumbnails are regenerated or deleted.
 - Existing rows that have not been backfilled yet (for example offline roots)
   keep the safe defaults `unknown` / `none` / `''` until they are scanned.
 

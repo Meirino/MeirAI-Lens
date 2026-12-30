@@ -3,8 +3,9 @@
 //! Usage:
 //!   meirai-lens-bench all --root <dir> --out <dir> [--label <name>]
 //!       [--thumb-sample all|N] [--sweep-n 240|0] [--preview-n 48] [--workers N]
-//!       [--skip-thumbs]
+//!       [--scan-workers N] [--skip-thumbs]
 //!   meirai-lens-bench seed-app --root <dir> --data-dir <dir> [--workers 12] [--no-thumbs]
+//!       [--scan-workers N]
 //!   meirai-lens-bench queue-build --db <catalog.sqlite> --cache <dir> [--workers 1]
 //!
 //! Benchmarks always run against real image folders opened read-only:
@@ -14,7 +15,9 @@
 //! or `--data-dir`. No synthetic catalogs or generated images are used.
 
 use meirai_lens_engine::db::{add_root, list_roots, now_ms, open_catalog, open_reader};
-use meirai_lens_engine::index::{enqueue_background_thumbs, scan_root};
+use meirai_lens_engine::index::{
+    enqueue_background_thumbs, scan_root_with_options, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
+};
 use meirai_lens_engine::metadata::PARSER_VERSION;
 use meirai_lens_engine::model::{SearchRequest, SortKey, PREVIEW_SPEC, THUMB_SPEC};
 use meirai_lens_engine::search::{explain_search, search_images, sqlite_version};
@@ -638,27 +641,40 @@ fn run_real_search_bench(conn: &Connection, db_bytes: u64, total_rows: i64) -> V
 // seed-app command
 // ---------------------------------------------------------------------------
 
-fn seed_app(root: &str, data_dir: &Path, workers: usize, with_thumbs: bool) -> Result<(), String> {
+fn seed_app(
+    root: &str,
+    data_dir: &Path,
+    workers: usize,
+    scan_workers: usize,
+    with_thumbs: bool,
+) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let db_path = data_dir.join("catalog.sqlite");
     let cache_dir = data_dir.join("cache");
     let mut conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
     let root_id = add_root(&conn, root).map_err(|e| e.to_string())?;
     let started = Instant::now();
-    let outcome = scan_root(&mut conn, root_id, root, |st| {
-        if st.files_seen % 2000 == 0 && st.files_seen > 0 && st.phase == "scanning" {
-            eprintln!("  scanned {} files, indexed {}", st.files_seen, st.indexed);
-        }
-    })
+    let outcome = scan_root_with_options(
+        &mut conn,
+        root_id,
+        root,
+        ScanOptions::with_workers(scan_workers),
+        |st| {
+            if st.files_seen % 2000 == 0 && st.files_seen > 0 && st.phase == "scanning" {
+                eprintln!("  scanned {} files, indexed {}", st.files_seen, st.indexed);
+            }
+        },
+    )
     .map_err(|e| e.to_string())?;
     eprintln!(
-        "metadata scan: {} files, {} indexed, {} unchanged, {} errors, {} missing, {:.0} ms",
+        "metadata scan: {} files, {} indexed, {} unchanged, {} errors, {} missing, {:.0} ms (scan_io_workers={})",
         outcome.files_seen,
         outcome.indexed,
         outcome.unchanged,
         outcome.errors,
         outcome.missing_marked,
-        outcome.duration_ms
+        outcome.duration_ms,
+        scan_workers
     );
     if with_thumbs {
         let thumbs = ThumbService::new(cache_dir, workers);
@@ -776,7 +792,10 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(12);
         let with_thumbs = opt(&opts, "no-thumbs").is_none();
-        if let Err(e) = seed_app(&root, &data_dir, workers, with_thumbs) {
+        let scan_workers: usize = opt(&opts, "scan-workers")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_SCAN_IO_WORKERS);
+        if let Err(e) = seed_app(&root, &data_dir, workers, scan_workers, with_thumbs) {
             eprintln!("seed-app failed: {e}");
             std::process::exit(1);
         }
@@ -801,6 +820,9 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(48);
     let workers_override: Option<usize> = opt(&opts, "workers").and_then(|s| s.parse().ok());
+    let scan_workers: usize = opt(&opts, "scan-workers")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_SCAN_IO_WORKERS);
     let skip_thumbs = opt(&opts, "skip-thumbs").is_some();
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
@@ -832,7 +854,14 @@ fn main() {
     let mut conn = open_catalog(&real_db).expect("open real catalog");
     let root_id = add_root(&conn, &root).expect("add root");
     let scan_start = Instant::now();
-    let outcome = scan_root(&mut conn, root_id, &root, |_| {}).expect("scan root");
+    let outcome = scan_root_with_options(
+        &mut conn,
+        root_id,
+        &root,
+        ScanOptions::with_workers(scan_workers),
+        |_| {},
+    )
+    .expect("scan root");
     let scan_elapsed = scan_start.elapsed().as_secs_f64();
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); ANALYZE; PRAGMA optimize;");
     let real_db_bytes = db_file_size(&real_db);
@@ -981,6 +1010,7 @@ fn main() {
         "label": label,
         "root": root,
         "parserVersion": PARSER_VERSION,
+        "scanIoWorkers": scan_workers,
         "sqliteVersion": sqlite_version(),
         "machine": {
             "logicalCpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),

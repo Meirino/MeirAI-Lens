@@ -10,8 +10,9 @@ use meirai_lens_engine::db::{
     store_setting, total_images,
 };
 use meirai_lens_engine::index::{
-    enqueue_background_thumbs, get_image_detail, image_source, image_source_with_state,
-    read_raw_metadata, scan_root,
+    backfill_stale_metadata, enqueue_background_thumbs, get_image_detail, image_source,
+    image_source_with_state, read_raw_metadata, scan_root_with_options, BackfillAction,
+    BackfillOptions, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
 };
 use meirai_lens_engine::model::{
     AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RootInfo, SavedFilter,
@@ -20,7 +21,7 @@ use meirai_lens_engine::model::{
 use meirai_lens_engine::search::{search_images as engine_search_images, SearchError};
 use meirai_lens_engine::thumbs::ThumbService;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, State};
@@ -36,6 +37,27 @@ struct AppState {
     cache_dir: PathBuf,
     thumbs: Arc<ThumbService>,
     scan: Arc<ScanController>,
+    /// First-paint signal from the UI; gates startup scan and backfill (M1-09).
+    ui_ready: Arc<AtomicBool>,
+    /// Number of active visible thumbnail/preview I/O requests; backfill pauses
+    /// while this is non-zero so the UI gets disk/CPU priority (M1-08).
+    ui_io_busy: Arc<AtomicUsize>,
+}
+
+/// RAII counter around visible thumbnail/preview work.
+struct UiIoBusyGuard(Arc<AtomicUsize>);
+
+impl UiIoBusyGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for UiIoBusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Bundle identifier used before the MeirAI Lens rebrand. Kept here only for
@@ -162,6 +184,14 @@ fn thumb_workers() -> usize {
         .unwrap_or(12)
 }
 
+fn scan_workers() -> usize {
+    std::env::var("MEIRAI_LENS_SCAN_WORKERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=16).contains(n))
+        .unwrap_or(DEFAULT_SCAN_IO_WORKERS)
+}
+
 fn update_status(scan: &ScanController, f: impl FnOnce(&mut ScanStatus)) {
     if let Ok(mut status) = scan.status.lock() {
         f(&mut status);
@@ -260,14 +290,20 @@ fn run_scan_cycle(
         let base_indexed = scan.status.lock().map(|s| s.indexed).unwrap_or(0);
         let base_unchanged = scan.status.lock().map(|s| s.unchanged).unwrap_or(0);
         let base_errors = scan.status.lock().map(|s| s.errors).unwrap_or(0);
-        let outcome = scan_root(&mut conn, root.id, &root.path, |progress| {
-            update_status(scan, |s| {
-                s.files_seen = base_seen + progress.files_seen;
-                s.indexed = base_indexed + progress.indexed;
-                s.unchanged = base_unchanged + progress.unchanged;
-                s.errors = base_errors + progress.errors;
-            });
-        });
+        let outcome = scan_root_with_options(
+            &mut conn,
+            root.id,
+            &root.path,
+            ScanOptions::with_workers(scan_workers()),
+            |progress| {
+                update_status(scan, |s| {
+                    s.files_seen = base_seen + progress.files_seen;
+                    s.indexed = base_indexed + progress.indexed;
+                    s.unchanged = base_unchanged + progress.unchanged;
+                    s.errors = base_errors + progress.errors;
+                });
+            },
+        );
         match outcome {
             Ok(out) => {
                 update_status(scan, |s| {
@@ -337,6 +373,46 @@ fn track_background_thumbs(thumbs: &Arc<ThumbService>, scan: &Arc<ScanController
         s.phase = "idle".into();
         s.message = "Up to date".into();
     });
+}
+
+/// Low-priority metadata-only parser-version backfill (M1-08). Waits for the
+/// first-paint signal, pauses while a scan or visible preview/thumbnail I/O is
+/// active, and updates stale rows in small committed batches so an interrupted
+/// pass resumes on the next launch. Never touches thumbnail/preview caches.
+fn run_backfill_thread(
+    db_path: &Path,
+    scan: &Arc<ScanController>,
+    ui_ready: &Arc<AtomicBool>,
+    ui_io_busy: &Arc<AtomicUsize>,
+) -> Result<(), String> {
+    while !ui_ready.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut conn = open_catalog(db_path).map_err(|e| e.to_string())?;
+    let roots = list_roots(&conn).map_err(|e| e.to_string())?;
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let tuples: Vec<(i64, String)> = roots
+        .iter()
+        .map(|root| (root.id, root.path.clone()))
+        .collect();
+    let options = BackfillOptions::default();
+    let outcome = backfill_stale_metadata(&mut conn, &tuples, &options, |_progress| {
+        if scan.running.load(Ordering::SeqCst) || ui_io_busy.load(Ordering::SeqCst) > 0 {
+            BackfillAction::Pause
+        } else {
+            BackfillAction::Continue
+        }
+    })
+    .map_err(|e| e.message)?;
+    if outcome.updated > 0 || outcome.skipped > 0 {
+        eprintln!(
+            "MeirAI Lens: metadata backfill updated {} rows ({} skipped, {} errors)",
+            outcome.updated, outcome.skipped, outcome.errors
+        );
+    }
+    Ok(())
 }
 
 /// Startup background queue rebuild when the filesystem autoscan is disabled
@@ -422,6 +498,32 @@ async fn add_root(state: State<'_, AppState>, path: String) -> Result<RootInfo, 
         .ok_or_else(|| "Folder was added but could not be read back".to_string())
 }
 
+/// Called by the frontend after the first catalog frame has painted (M1-09).
+/// Releases the catalog-first startup scan and the low-priority metadata
+/// backfill; repeated/StrictMode calls are harmless.
+#[tauri::command]
+fn startup_ready(state: State<'_, AppState>) -> bool {
+    let no_autoscan = std::env::var("MEIRAI_LENS_NO_AUTOSCAN").ok().as_deref() == Some("1");
+    let mut started_scan = false;
+    if !no_autoscan && !state.scan.running.load(Ordering::SeqCst) {
+        if let Ok(conn) = open_reader(&state.db_path) {
+            if let Ok(roots) = list_roots(&conn) {
+                if !roots.is_empty() {
+                    started_scan = trigger_scan(
+                        state.db_path.clone(),
+                        state.thumbs.clone(),
+                        state.scan.clone(),
+                    );
+                }
+            }
+        }
+    }
+    // Set readiness after trigger_scan marks the scan running, so the backfill
+    // thread either pauses for the scan or starts immediately when autoscan is off.
+    state.ui_ready.store(true, Ordering::SeqCst);
+    started_scan
+}
+
 #[tauri::command]
 fn rescan(state: State<'_, AppState>) -> bool {
     // A manual Rescan also clears transient thumbnail-failure backoff so the
@@ -503,7 +605,9 @@ async fn set_favorite_cmd(
 async fn ensure_thumbnail(state: State<'_, AppState>, id: i64) -> Result<String, String> {
     let db_path = state.db_path.clone();
     let thumbs = state.thumbs.clone();
+    let ui_io_busy = state.ui_io_busy.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _busy = UiIoBusyGuard::new(ui_io_busy);
         let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
         let (src, size, mtime, state) = image_source_with_state(&conn, id)
             .map_err(|e| e.message)?
@@ -522,7 +626,9 @@ async fn ensure_thumbnail(state: State<'_, AppState>, id: i64) -> Result<String,
 async fn ensure_preview(state: State<'_, AppState>, id: i64) -> Result<String, String> {
     let db_path = state.db_path.clone();
     let thumbs = state.thumbs.clone();
+    let ui_io_busy = state.ui_io_busy.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _busy = UiIoBusyGuard::new(ui_io_busy);
         let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
         let (src, size, mtime, state) = image_source_with_state(&conn, id)
             .map_err(|e| e.message)?
@@ -813,16 +919,42 @@ pub fn run() {
                 running: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
             });
+            let ui_ready = Arc::new(AtomicBool::new(false));
+            let ui_io_busy = Arc::new(AtomicUsize::new(0));
             let state = AppState {
                 db_path: db_path.clone(),
                 cache_dir,
                 thumbs: thumbs.clone(),
                 scan: scan.clone(),
+                ui_ready: ui_ready.clone(),
+                ui_io_busy: ui_io_busy.clone(),
             };
             app.manage(state);
 
-            let no_autoscan = std::env::var("MEIRAI_LENS_NO_AUTOSCAN").ok().as_deref() == Some("1");
             if !roots.is_empty() {
+                // M1-08: low-priority metadata-only parser backfill thread. It
+                // waits for first paint, then pauses while a scan or visible
+                // thumbnail/preview I/O is active.
+                let backfill_db = db_path.clone();
+                let backfill_scan = scan.clone();
+                let backfill_ready = ui_ready.clone();
+                let backfill_busy = ui_io_busy.clone();
+                std::thread::Builder::new()
+                    .name("afb-backfill".into())
+                    .spawn(move || {
+                        if let Err(err) = run_backfill_thread(
+                            &backfill_db,
+                            &backfill_scan,
+                            &backfill_ready,
+                            &backfill_busy,
+                        ) {
+                            eprintln!("MeirAI Lens: metadata backfill failed: {err}");
+                        }
+                    })
+                    .ok();
+
+                let no_autoscan =
+                    std::env::var("MEIRAI_LENS_NO_AUTOSCAN").ok().as_deref() == Some("1");
                 if no_autoscan {
                     // M1-12: even without a startup catalog scan, resume the
                     // low-priority background thumbnail queue for catalog rows
@@ -838,15 +970,17 @@ pub fn run() {
                             }
                         })
                         .ok();
-                } else {
-                    trigger_scan(db_path, thumbs, scan);
                 }
+                // M1-09: normal startup does not scan here. The frontend calls
+                // `startup_ready` after the catalog's first frame is painted,
+                // which starts the background incremental scan.
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             library_status,
             add_root,
+            startup_ready,
             rescan,
             remove_root_cmd,
             search_images,

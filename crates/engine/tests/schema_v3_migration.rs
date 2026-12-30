@@ -5,7 +5,10 @@ use meirai_lens_engine::db::{
     add_root, favorite_count, list_saved_filters, load_settings, open_catalog, save_filter,
     set_favorite, store_setting, SCHEMA_VERSION,
 };
-use meirai_lens_engine::index::{get_image_detail, scan_root};
+use meirai_lens_engine::index::{
+    backfill_stale_metadata, get_image_detail, scan_root, BackfillAction, BackfillOptions,
+    BackfillOutcome,
+};
 use meirai_lens_engine::metadata::PARSER_VERSION;
 use meirai_lens_engine::model::{SearchRequest, SortKey, PREVIEW_SPEC, THUMB_SPEC};
 use meirai_lens_engine::search::search_images;
@@ -549,15 +552,44 @@ fn parser_version_backfill_updates_generator_preserves_user_data_and_thumbnail_k
     };
     assert_eq!(before_ids, vec![11, 22, 33]);
 
-    // Run the normal scan. Because the legacy rows have parser_version=1 while
-    // PARSER_VERSION is now 3 (and size/mtime match), only the parser-version
-    // mismatch triggers the metadata-only backfill.
+    // M1-08: the normal scan skips stale rows with unchanged fingerprints
+    // (no header reads); the low-priority metadata-only backfill pass reparses
+    // them in place.
     assert_eq!(PARSER_VERSION, 3);
     let out = scan_root(&mut conn, 1, &root.to_string_lossy(), |_| {}).unwrap();
     assert_eq!(out.files_seen, 3);
-    assert_eq!(out.indexed, 3, "all legacy rows are backfilled");
-    assert_eq!(out.unchanged, 0);
+    assert_eq!(out.indexed, 0, "scan leaves stale parser rows for backfill");
+    assert_eq!(out.unchanged, 3);
     assert_eq!(out.errors, 0);
+    let stale: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE parser_version=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 3, "stale rows are untouched by the fast scan");
+
+    let roots = vec![(1i64, root.to_string_lossy().to_string())];
+    let backfill = backfill_stale_metadata(
+        &mut conn,
+        &roots,
+        &BackfillOptions {
+            batch_size: 2,
+            io_workers: 1,
+            pause_ms: 1,
+        },
+        |_| BackfillAction::Continue,
+    )
+    .unwrap();
+    assert_eq!(
+        backfill,
+        BackfillOutcome {
+            updated: 3,
+            skipped: 0,
+            errors: 0
+        }
+    );
 
     let rows: Vec<(i64, String, String, String, i64)> = {
         let mut stmt = conn

@@ -117,3 +117,139 @@ Reproduction artifacts (not committed; regenerate with the commands in
 `docs/phase-1-baseline.md` and the SQL above):
 `bench-out/phase1-baseline/audit-fast.log` and
 `bench-out/phase1-baseline/audit-cold.log`.
+
+## Milestone 1 scan pipeline (M1-07, M1-08, M1-09)
+
+### M1-07 — Bounded parallel metadata scan
+
+Implemented in `crates/engine/src/index.rs`:
+
+- The ordered directory walker stays on the caller thread. A persistent bounded
+  `IoPool` runs one I/O task per file: `stat` the file, compare its
+  `(size, mtime)` fingerprint with the existing catalog row, and only for
+  new/changed files read the header and extract metadata/generator origin.
+  Unchanged rows never open the file; stale parser-version rows are also left
+  for M1-08's separate metadata backfill.
+- Worker results are stitched back into walker order before writing, so image
+  IDs and enumeration order are identical for any worker count. The caller
+  thread remains the single SQLite writer, committing one transaction per
+  200-file batch; `temp.scan_seen` missing-file reconciliation is unchanged.
+- `ScanOptions { io_workers }` / `scan_root_with_options` allow per-scan
+  configuration; CLI `--scan-workers N` and Tauri env
+  `MEIRAI_LENS_SCAN_WORKERS` expose it. Default: **2** workers.
+
+Fresh catalog scan worker sweep (real libraries, read-only; fast run on
+`C:\Users\JJMei\ComfyUI\output`, 1,341 images / 2.08 GB; cold run on
+`J:\Imagenes\AI Slop`, 22,491 images / 42.34 GB with 2 unreadable PNG error
+rows). All runs were fresh catalogs via
+`meirai-lens-bench seed-app --no-thumbs --scan-workers N`:
+
+| Library | Workers | Dispatch | Scan seconds | ms/file | Indexed / errors |
+| --- | ---: | --- | ---: | ---: | --- |
+| Fast SSD (1,341) | 1 | final chunked pool | 1.516 | 1.13 | 1,341 / 0 |
+| Fast SSD (1,341) | 2 | final chunked pool | 1.131 | 0.84 | 1,341 / 0 |
+| Fast SSD (1,341) | 4 | final chunked pool | 0.974 | 0.73 | 1,341 / 0 |
+| Fast SSD (1,341) | 6 | final chunked pool | 0.855 | 0.64 | 1,341 / 0 |
+| Fast SSD (1,341) | 8 | final chunked pool | 0.843 | 0.63 | 1,341 / 0 |
+| Cold HDD (22,491) | 2 | per-file pool (sweep) | 589.982 | 26.23 | 22,491 / 2 |
+| Cold HDD (22,491) | 4 | per-file pool (sweep) | 703.604 | 31.28 | 22,491 / 2 |
+| Cold HDD (22,491) | 2 | final chunked pool | 654.530 | 29.10 | 22,491 / 2 |
+| Cold HDD (22,491) | 6 / 8 | not run on HDD | — | — | 4 workers already regressed HDD ~19%; higher concurrency was not pursued |
+
+Fast SSD results (warm filesystem cache, final chunked-dispatch code, fresh
+catalogs): 1 worker 1.52 s, **2 workers 1.13 s**, 4 workers 0.97 s, 6 workers
+0.86 s, 8 workers 0.84 s (1,341 files). The first post-build 2-worker pass was
+slower (2.6 s) due to cold file cache, showing how much cache state matters.
+
+**Chosen worker count: 2.** Two workers give the bulk of the SSD benefit over
+the single-reader baseline (1.52 s → 1.13 s, ~25%) while limiting extra random
+readers; 4/6/8 workers improve SSD only another ~14–25% but progressively hurt
+spinning HDD seek behaviour (cold HDD sweep: 2 workers 590.0 s, 4 workers
+703.6 s, and the final chunked 2-worker pass 654.5 s against a 319.7 s
+single-reader Phase 0 baseline). The engine keeps the count configurable;
+spinning-disk users should set `MEIRAI_LENS_SCAN_WORKERS=1` to disable parallel
+file I/O entirely. The cold HDD result is intentionally reported as **mixed**:
+parallel queue depth helps SSD but causes seek thrash on one SATA HDD. If a
+future pass needs HDD parity, the next mitigation is an adaptive default based
+on device seek-penalty (or per-root worker selection).
+
+Compare with previous cold scans: Phase 0 single-reader baseline **319.71 s**;
+Phase 1 baseline (1,334/22,491) **222.28 s**; after M1-02 **205.73 s**. The
+older cold passes were also subject to OS page-cache variance (see
+`docs/phase-1-baseline.md`), so the cold HDD worker sweep below is best read as
+a worker-scaling/seek-thrash warning, not a pristine cold-cache benchmark.
+
+A new fast `all` run at the default 2 scan workers (1,341 images / 2.09 GiB,
+`bench-out/m1-07/fast-all/results.json`) recorded: metadata scan 2.63 s (fresh
+catalog, run right after the release build), catalog 6.2 MB, peak scan memory
+16.9 MB; full thumbnail corpus 277.2 img/s in 4.84 s, 55.3 MB cache, 0 failed;
+previews 132.5 img/s; search browse p50 0.18 ms and broad text p50/p95
+1.02/1.03 ms. Against the Phase 1 baseline (1,334 images): thumbnails 257.5 →
+277.2 img/s, previews 123.0 → 132.5 img/s, browse 0.24 → 0.18 ms, broad text
+1.44 → 1.02 ms; no search/thumbnail regression. The fast metadata scan number
+is page-cache sensitive (baseline 4.65 s cold-ish, 1.47 s warm, then 1.13 s
+fresh-catalog worker sweep warm); compare alongside the sweep table rather than
+in isolation. The cold HDD full `all` suite was not rerun because its scan
+alone takes ~11 minutes with the parallel pool; the cold scan benchmark above
+and the unchanged-start timing cover M1-07/M1-09 for that library.
+
+### M1-08 — Low-priority background parser-version backfill
+
+- `index::backfill_stale_metadata(conn, roots, options, control)` finds rows
+  with `parser_version < PARSER_VERSION` (`missing=0`) in id order and re-reads
+  only headers. Rows are updated in place with an explicit `UPDATE` (identity,
+  path, size/mtime, favorites, filters, settings, and thumbnail cache keys are
+  untouched). Small committed batches (20 rows, 1 I/O worker by default) make
+  the pass resumable: rows updated by earlier batches carry the current parser
+  version, and processing stops on app exit so the next launch continues with
+  the remaining stale rows.
+- `control` returns `Continue` / `Pause` / `Stop` before each batch. The Tauri
+  `afb-backfill` thread waits for first paint, pauses while a catalog scan is
+  running or any visible `ensure_thumbnail` / `ensure_preview` I/O is active
+  (`ui_io_busy`), and runs with one worker; resume-on-launch is automatic.
+- Files whose fingerprint changed or whose root is offline are skipped and
+  left for the normal incremental scan (they remain stale and are retried
+  later).
+- Tests (`crates/engine/tests/scan_pipeline.rs`): all stale rows reparsed after
+  a parser bump, IDs/favorites preserved, 10 thumbnail/preview cache files keep
+  identical bytes/count (no regeneration/deletion), a pass interrupted after
+  the first batch resumes after reopening the catalog, Pause is honored, and
+  changed/missing files are left for the normal scan.
+
+### M1-09 — Catalog-first startup with background incremental scan
+
+- The Tauri setup no longer starts a filesystem scan before the window loads.
+  The existing catalog is opened and served immediately via `open_reader`;
+  the frontend loads and paints the first gallery/welcome frame, then after
+  `requestAnimationFrame` calls `startup_ready`. That command starts the
+  background incremental scan (unless `MEIRAI_LENS_NO_AUTOSCAN=1`) and releases
+  the backfill thread. There is no blocking modal and no blank first paint.
+- `run_scan_cycle` updates the existing `ScanStatus` as before, so scanning
+  progress remains visible in the non-blocking header status while the gallery
+  stays interactive. Unchanged rows skip header reads (fingerprint check only),
+  and parser-version catch-up happens in the M1-08 background pass rather than
+  during the startup scan.
+- `startup_ready` is idempotent (safe under React StrictMode) and `MEIRAI_LENS_NO_AUTOSCAN=1`
+  still suppresses the automatic scan for seeded tests.
+- Local CDP probe (debug app, seeded 22,491-row cold catalog): 27 gallery
+  cards were already rendered at **1.74 s** while `library_status` reported
+  `scan.running=true`, `phase="scanning"`, `message="Scanning folders"` and
+  `totalImages=22491`; there was no blank first paint or blocking modal.
+
+Unchanged-start scan timings (existing catalog, parser version current, default
+2 scan I/O workers, zero header reads; all 1,341 / 22,491 rows unchanged):
+
+| Library | Unchanged-start scan |
+| --- | ---: |
+| Fast SSD (1,341 rows) | 56 ms |
+| Cold HDD (22,491 rows, warm OS metadata cache) | 635 ms |
+
+These are `seed-app --no-thumbs` warm-start timings; the earlier Phase 1
+single-reader baseline was 18 ms fast / 197 ms cold on smaller/older catalogs.
+The new path performs explicit path `fs::metadata` + fingerprint DB checks in
+the worker pool (the old warm number benefited from `DirEntry` cached metadata
+and no worker dispatch), but it still skips every file header/pixel read and
+remains sub-second for 22.5k rows. The catalog-first UI does not block on this
+scan: it renders the first gallery page from SQLite before `startup_ready`
+triggers the background pass, and scanning status/progress is shown
+non-blockingly while the user can browse, search, and open images.
