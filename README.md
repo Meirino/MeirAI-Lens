@@ -7,7 +7,7 @@ This repository contains **MeirAI Lens v0.2.0**: the completed Phase 0 validatio
 - **Benchmarks** run read-only against real local libraries: `C:\Users\JJMei\ComfyUI\output` (1,325 supported images, 2.07 GB, fast SSD) and `J:\Imagenes\AI Slop` (22,491 supported images, 42.34 GB, cold HDD). No synthetic catalogs are used for benchmark measurements.
 - **Committed screenshots and UI smoke tests** use a safe synthetic demo library (`demo/images/`, 21 procedural illustrations with realistic metadata). No real collection images or screenshots are published in this repository.
 
-The measured results and Phase 0 decisions live in [docs/phase-0-report.md](docs/phase-0-report.md).
+The measured results and Phase 0 decisions live in [docs/phase-0-report.md](docs/phase-0-report.md). Phase 1 baseline metrics and generator-metadata container support are recorded in [docs/phase-1-baseline.md](docs/phase-1-baseline.md), the generator-origin classifier precedence rules are in [docs/generator-origin.md](docs/generator-origin.md), and thumbnail error backoff/startup resume behavior is documented in [docs/thumbnail-queue.md](docs/thumbnail-queue.md).
 
 ![Gallery](docs/assets/ui-gallery.png)
 
@@ -103,8 +103,9 @@ See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evi
 | `npx.cmd tauri build --no-bundle` | Build the release executable at `target\release\meirai-lens.exe`. |
 | `npx.cmd tauri build` | Build the release executable and Windows installers (NSIS/MSI). |
 | `npx.cmd tauri build --debug --no-bundle` | Build the debug executable at `target\debug\meirai-lens.exe`. |
-| `cargo test --workspace` | 24 tests: 18 engine unit, 2 adapter-fixture, 2 catalog/FTS-migration, and 2 legacy app-data migration tests; plus app compile checks. |
+| `cargo test --workspace` | 52 tests: 19 engine unit, 2 adapter-fixture, 2 catalog/FTS-migration, 7 generator-metadata container fixtures, 10 generator-origin classifier tests, 3 schema-v3-migration/backfill tests, 7 thumbnail-queue/backoff/startup-resume tests, and 2 legacy app-data migration tests; plus app compile checks. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- seed-app --root <dir> --data-dir <dir> --workers 12` | Read-only scan of a real folder into a catalog + thumbnail cache. |
+| `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- queue-build --db <catalog.sqlite> --cache <dir> --workers 1` | Measure startup thumbnail-queue rebuild time for an existing catalog (fresh vs cached). |
 
 ### Phase 0 real-data benchmarks
 

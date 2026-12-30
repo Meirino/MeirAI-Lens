@@ -16,12 +16,42 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const THUMB_EDGE: u32 = 512;
 pub const PREVIEW_EDGE: u32 = 1600;
 pub const JPEG_QUALITY: u8 = 82;
 const MAX_DECODE_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Retry backoff for transient thumbnail failures (locked file, temporary I/O
+/// error, etc.). The delay doubles with each failed attempt, starting at
+/// `base_delay` and capped at `max_delay`. `metadata_state='error'` rows are
+/// not enqueued at all; a changed fingerprint gets a new cache key and is not
+/// affected by the old failure; [`ThumbService::retry_thumbnail`] bypasses the
+/// active backoff for an explicit manual retry.
+#[derive(Clone, Copy, Debug)]
+pub struct ThumbRetryPolicy {
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for ThumbRetryPolicy {
+    fn default() -> Self {
+        ThumbRetryPolicy {
+            base_delay: Duration::from_secs(10),
+            max_delay: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Outcome of a non-blocking background enqueue request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Queued,
+    AlreadyQueued,
+    Cached,
+    Backoff,
+}
 
 /// Deterministic cache name for an image fingerprint and size variant.
 pub fn cache_rel_path(id: i64, size_bytes: i64, mtime_ns: i64, spec: &str) -> String {
@@ -201,6 +231,17 @@ struct Job {
     src: PathBuf,
     dst: PathBuf,
     spec: RenderSpec,
+    id: i64,
+    spec_name: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct FailureState {
+    id: i64,
+    spec_name: &'static str,
+    attempts: u32,
+    next_retry_at: Instant,
+    last_error: String,
 }
 
 struct JobEntry {
@@ -214,11 +255,13 @@ struct State {
     high_q: VecDeque<String>,
     low_q: VecDeque<String>,
     waiters: HashMap<String, Vec<Sender<Result<PathBuf, String>>>>,
+    failures: HashMap<String, FailureState>,
     shutdown: bool,
 }
 
 struct Inner {
     cache_dir: PathBuf,
+    retry_policy: ThumbRetryPolicy,
     state: Mutex<State>,
     cv: Condvar,
     completed: AtomicU64,
@@ -235,14 +278,26 @@ pub struct ThumbService {
 
 impl ThumbService {
     pub fn new(cache_dir: PathBuf, workers: usize) -> Self {
+        Self::with_retry_policy(cache_dir, workers, ThumbRetryPolicy::default())
+    }
+
+    /// Same as [`ThumbService::new`] but with an explicit transient-failure
+    /// backoff policy (useful for tests and tuning).
+    pub fn with_retry_policy(
+        cache_dir: PathBuf,
+        workers: usize,
+        retry_policy: ThumbRetryPolicy,
+    ) -> Self {
         let workers = workers.clamp(1, 32);
         let inner = Arc::new(Inner {
             cache_dir,
+            retry_policy,
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 high_q: VecDeque::new(),
                 low_q: VecDeque::new(),
                 waiters: HashMap::new(),
+                failures: HashMap::new(),
                 shutdown: false,
             }),
             cv: Condvar::new(),
@@ -287,22 +342,25 @@ impl ThumbService {
 
     fn make_job(&self, id: i64, src: &Path, size_bytes: i64, mtime_ns: i64, spec: &str) -> Job {
         let dst = cache_abs_path(&self.inner.cache_dir, id, size_bytes, mtime_ns, spec);
-        let render = if spec == PREVIEW_SPEC {
-            RenderSpec::preview()
+        let (render, spec_name) = if spec == PREVIEW_SPEC {
+            (RenderSpec::preview(), PREVIEW_SPEC)
         } else {
-            RenderSpec::thumb()
+            (RenderSpec::thumb(), THUMB_SPEC)
         };
         Job {
             cache_key: dst.to_string_lossy().to_string(),
             src: src.to_path_buf(),
             dst,
             spec: render,
+            id,
+            spec_name,
         }
     }
 
     /// Ensure a thumbnail exists. Returns immediately on a cache hit; otherwise
     /// enqueues at high priority (promoting a queued low-priority job) and
-    /// blocks until a worker finishes.
+    /// blocks until a worker finishes. Active transient-failure backoff is
+    /// respected so viewport re-renders do not hammer a failing file.
     pub fn ensure_thumbnail(
         &self,
         id: i64,
@@ -311,7 +369,7 @@ impl ThumbService {
         mtime_ns: i64,
     ) -> Result<PathBuf, String> {
         let job = self.make_job(id, src, size_bytes, mtime_ns, THUMB_SPEC);
-        self.ensure_job(job, true)
+        self.ensure_job(job, true, false)
     }
 
     pub fn ensure_preview(
@@ -322,10 +380,44 @@ impl ThumbService {
         mtime_ns: i64,
     ) -> Result<PathBuf, String> {
         let job = self.make_job(id, src, size_bytes, mtime_ns, PREVIEW_SPEC);
-        self.ensure_job(job, true)
+        self.ensure_job(job, true, false)
     }
 
-    fn ensure_job(&self, job: Job, high: bool) -> Result<PathBuf, String> {
+    /// Explicit manual retry: clears any failure backoff for this fingerprint
+    /// and runs the thumbnail at high priority.
+    pub fn retry_thumbnail(
+        &self,
+        id: i64,
+        src: &Path,
+        size_bytes: i64,
+        mtime_ns: i64,
+    ) -> Result<PathBuf, String> {
+        let job = self.make_job(id, src, size_bytes, mtime_ns, THUMB_SPEC);
+        self.ensure_job(job, true, true)
+    }
+
+    /// Explicit manual retry for a preview (same backoff semantics as
+    /// [`ThumbService::retry_thumbnail`]).
+    pub fn retry_preview(
+        &self,
+        id: i64,
+        src: &Path,
+        size_bytes: i64,
+        mtime_ns: i64,
+    ) -> Result<PathBuf, String> {
+        let job = self.make_job(id, src, size_bytes, mtime_ns, PREVIEW_SPEC);
+        self.ensure_job(job, true, true)
+    }
+
+    /// Clear all transient-failure backoff records (used by the manual Rescan
+    /// action so the next queue rebuild/visible request retries immediately).
+    pub fn clear_retry_backoff(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.failures.clear();
+        }
+    }
+
+    fn ensure_job(&self, job: Job, high: bool, bypass_backoff: bool) -> Result<PathBuf, String> {
         if job.dst.is_file() {
             return Ok(job.dst);
         }
@@ -340,6 +432,16 @@ impl ThumbService {
                 return Err("thumbnail service is shut down".into());
             }
             let key = job.cache_key.clone();
+            if bypass_backoff {
+                state.failures.remove(&key);
+            } else if let Some(failure) = state.failures.get(&key) {
+                if Instant::now() < failure.next_retry_at {
+                    return Err(format!(
+                        "thumbnail retry backoff active: {}",
+                        failure.last_error
+                    ));
+                }
+            }
             if let Some(entry) = state.entries.get_mut(&key) {
                 if high && !entry.high && !entry.in_flight {
                     entry.high = true;
@@ -369,17 +471,18 @@ impl ThumbService {
     }
 
     /// Queue background work without blocking. Existing queued high-priority
-    /// jobs are never demoted, and cache hits are skipped without locking.
+    /// jobs are never demoted, cache hits are skipped without locking, and
+    /// duplicate/backoff requests are ignored.
     pub fn enqueue_background(
         &self,
         id: i64,
         src: &Path,
         size_bytes: i64,
         mtime_ns: i64,
-    ) -> Result<(), String> {
+    ) -> Result<EnqueueOutcome, String> {
         let job = self.make_job(id, src, size_bytes, mtime_ns, THUMB_SPEC);
         if job.dst.is_file() {
-            return Ok(());
+            return Ok(EnqueueOutcome::Cached);
         }
         let mut state = self
             .inner
@@ -391,7 +494,12 @@ impl ThumbService {
         }
         let key = job.cache_key.clone();
         if state.entries.contains_key(&key) {
-            return Ok(());
+            return Ok(EnqueueOutcome::AlreadyQueued);
+        }
+        if let Some(failure) = state.failures.get(&key) {
+            if Instant::now() < failure.next_retry_at {
+                return Ok(EnqueueOutcome::Backoff);
+            }
         }
         state.entries.insert(
             key.clone(),
@@ -403,7 +511,7 @@ impl ThumbService {
         );
         state.low_q.push_back(key);
         self.inner.cv.notify_all();
-        Ok(())
+        Ok(EnqueueOutcome::Queued)
     }
 
     /// Wait until queues are empty and no worker is active. Intended for tests,
@@ -439,6 +547,9 @@ impl ThumbService {
             state.shutdown = true;
             state.high_q.clear();
             state.low_q.clear();
+            // Drop queued (not in-flight) entries so pending reflects only work
+            // a worker is actively finishing; `wait_idle` can then observe it.
+            state.entries.retain(|_, entry| entry.in_flight);
             // Wake waiters with an error rather than leaving them blocked.
             for (_, senders) in state.waiters.drain() {
                 for tx in senders {
@@ -519,6 +630,11 @@ fn worker_loop(inner: Arc<Inner>) {
             inner.failed.fetch_add(1, Ordering::Relaxed);
         }
         if let Ok(mut state) = inner.state.lock() {
+            if ok {
+                clear_failure(&mut state.failures, &job);
+            } else if let Err(err) = &result {
+                record_failure(&mut state.failures, &job, err, &inner.retry_policy);
+            }
             state.entries.remove(&job.cache_key);
             if let Some(waiters) = state.waiters.remove(&job.cache_key) {
                 for tx in waiters {
@@ -527,6 +643,54 @@ fn worker_loop(inner: Arc<Inner>) {
             }
             inner.cv.notify_all();
         }
+    }
+}
+
+fn clear_failure(failures: &mut HashMap<String, FailureState>, job: &Job) {
+    failures.remove(&job.cache_key);
+    // A success on a new fingerprint also clears stale failures for older
+    // fingerprints of the same image/spec.
+    failures.retain(|key, state| {
+        key == &job.cache_key || state.id != job.id || state.spec_name != job.spec_name
+    });
+}
+
+fn record_failure(
+    failures: &mut HashMap<String, FailureState>,
+    job: &Job,
+    error: &str,
+    policy: &ThumbRetryPolicy,
+) {
+    let attempts = failures
+        .get(&job.cache_key)
+        .map(|state| state.attempts)
+        .unwrap_or(0)
+        .saturating_add(1);
+    // Keep one failure record per image/spec: a changed file fingerprint
+    // replaces the old failure instead of accumulating stale entries.
+    failures.retain(|key, state| {
+        key == &job.cache_key || state.id != job.id || state.spec_name != job.spec_name
+    });
+    failures.insert(
+        job.cache_key.clone(),
+        FailureState {
+            id: job.id,
+            spec_name: job.spec_name,
+            attempts,
+            next_retry_at: Instant::now() + retry_delay(policy, attempts),
+            last_error: error.to_string(),
+        },
+    );
+}
+
+fn retry_delay(policy: &ThumbRetryPolicy, attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(20);
+    let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let delay = policy.base_delay.saturating_mul(multiplier);
+    if delay > policy.max_delay {
+        policy.max_delay
+    } else {
+        delay
     }
 }
 

@@ -5,6 +5,7 @@
 //! benchmarked headlessly.
 
 pub mod db;
+pub mod generator;
 pub mod index;
 pub mod metadata;
 pub mod model;

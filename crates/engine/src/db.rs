@@ -7,7 +7,7 @@ use crate::model::{AppSettings, RootInfo, SavedFilter, SortKey};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS roots (
@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS images (
     clip_skip INTEGER,
     extra TEXT,
     extra_json TEXT,
+    generator TEXT NOT NULL DEFAULT 'unknown',
+    generator_confidence TEXT NOT NULL DEFAULT 'none',
+    generator_evidence TEXT NOT NULL DEFAULT '',
     UNIQUE(root_id, rel_path)
 );
 
@@ -62,6 +65,7 @@ CREATE INDEX IF NOT EXISTS idx_images_steps ON images(steps) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_seed ON images(seed_num) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_width ON images(width) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_height ON images(height) WHERE missing = 0;
+CREATE INDEX IF NOT EXISTS idx_images_generator ON images(generator);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
     prompt,
@@ -135,6 +139,36 @@ pub fn open_catalog(path: &Path) -> rusqlite::Result<Connection> {
              DROP TABLE IF EXISTS images_fts;",
         )?;
     }
+    // Schema v3 adds generator-origin columns and their index. Existing
+    // catalogs get the columns through ALTER TABLE before SCHEMA creates the
+    // index; rows, FTS content, favorites and settings are preserved in place.
+    // The background backfill only re-reads file metadata on the next scan
+    // (parser version bump); it never touches the thumbnail cache.
+    let has_images_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='images')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_images_table {
+        ensure_column(
+            &conn,
+            "images",
+            "generator",
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
+        ensure_column(
+            &conn,
+            "images",
+            "generator_confidence",
+            "TEXT NOT NULL DEFAULT 'none'",
+        )?;
+        ensure_column(
+            &conn,
+            "images",
+            "generator_evidence",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
     conn.execute_batch(SCHEMA)?;
     if needs_fts_rebuild {
         conn.execute_batch("INSERT INTO images_fts(images_fts) VALUES('rebuild');")?;
@@ -143,6 +177,28 @@ pub fn open_catalog(path: &Path) -> rusqlite::Result<Connection> {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(conn)
+}
+
+/// Add a column to an existing table when it is missing (idempotent, used by
+/// in-place schema migrations). Table/column/definition are compile-time
+/// constants at the call site, never user input.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
 }
 
 /// Open a strictly read-only reader for a catalog that has already been

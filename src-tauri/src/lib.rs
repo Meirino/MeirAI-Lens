@@ -10,7 +10,8 @@ use meirai_lens_engine::db::{
     store_setting, total_images,
 };
 use meirai_lens_engine::index::{
-    enqueue_background_thumbs, get_image_detail, image_source, read_raw_metadata, scan_root,
+    enqueue_background_thumbs, get_image_detail, image_source, image_source_with_state,
+    read_raw_metadata, scan_root,
 };
 use meirai_lens_engine::model::{
     AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RootInfo, SavedFilter,
@@ -230,13 +231,21 @@ fn run_scan_cycle(
         };
     });
 
-    let mut tuples: Vec<(i64, String)> = Vec::new();
-    let mut online: Vec<bool> = Vec::new();
-    for root in &roots {
-        let available = Path::new(&root.path).is_dir();
+    let tuples: Vec<(i64, String)> = roots
+        .iter()
+        .map(|root| (root.id, root.path.clone()))
+        .collect();
+    let online: Vec<bool> = roots
+        .iter()
+        .map(|root| Path::new(&root.path).is_dir())
+        .collect();
+    // M1-12: rebuild the low-priority background thumbnail queue from online
+    // catalog rows lacking cache files immediately at startup, before waiting
+    // for the filesystem scan. M1-11: error rows are skipped in the engine.
+    let _ = enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, thumbs);
+    for (root_index, root) in roots.iter().enumerate() {
+        let available = online[root_index];
         let _ = set_root_online(&conn, root.id, available);
-        online.push(available);
-        tuples.push((root.id, root.path.clone()));
         if !available {
             update_status(scan, |s| {
                 s.errors += 1;
@@ -277,43 +286,83 @@ fn run_scan_cycle(
         }
     }
 
-    // Background thumbnail fill at low priority. Visible-first requests from
-    // the UI are promoted ahead of this queue by the thumbnail service.
-    let queued = enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, thumbs)
-        .map_err(|e| e.message)? as u64;
+    // Queue rows discovered or changed by the scan. Jobs already queued by the
+    // startup resume (or by visible viewport requests) are deduplicated; cache
+    // hits are skipped; error rows are never queued.
+    enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, thumbs)
+        .map_err(|e| e.message)?;
     drop(conn);
-    update_status(scan, |s| {
-        s.phase = if queued > 0 {
-            "thumbs".into()
-        } else {
-            "idle".into()
-        };
-        s.thumbs_total = queued;
-        s.thumbs_done = 0;
-        s.message = if queued > 0 {
-            format!("Building thumbnails ({queued} queued)")
-        } else {
-            "Up to date".into()
-        };
-    });
-    if queued > 0 {
-        loop {
-            let (pending, _, _) = thumbs.stats();
-            let done = queued.saturating_sub(pending as u64);
-            update_status(scan, |s| {
-                s.thumbs_done = done;
-                s.thumbs_total = queued;
-            });
-            if pending == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+    track_background_thumbs(thumbs, scan);
+    Ok(())
+}
+
+/// Reflect the current background thumbnail queue in the scan status and wait
+/// until it drains (including jobs resumed at startup or requested by the UI).
+fn track_background_thumbs(thumbs: &Arc<ThumbService>, scan: &Arc<ScanController>) {
+    let (pending, _, _) = thumbs.stats();
+    if pending == 0 {
         update_status(scan, |s| {
-            s.thumbs_done = queued;
+            s.phase = "idle".into();
+            s.thumbs_done = 0;
+            s.thumbs_total = 0;
             s.message = "Up to date".into();
         });
+        return;
     }
+    let mut total = pending as u64;
+    update_status(scan, |s| {
+        s.phase = "thumbs".into();
+        s.thumbs_total = total;
+        s.thumbs_done = 0;
+        s.message = format!("Building thumbnails ({total} queued)");
+    });
+    loop {
+        let (pending, _, _) = thumbs.stats();
+        if pending == 0 {
+            break;
+        }
+        if pending as u64 > total {
+            total = pending as u64;
+        }
+        let done = total.saturating_sub(pending as u64);
+        update_status(scan, |s| {
+            s.thumbs_done = done;
+            s.thumbs_total = total;
+        });
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    update_status(scan, |s| {
+        s.thumbs_done = total;
+        s.thumbs_total = total;
+        s.phase = "idle".into();
+        s.message = "Up to date".into();
+    });
+}
+
+/// Startup background queue rebuild when the filesystem autoscan is disabled
+/// (for example seeded test data). Does not scan folders.
+fn resume_background_queue(
+    db_path: &Path,
+    thumbs: &Arc<ThumbService>,
+    scan: &Arc<ScanController>,
+) -> Result<(), String> {
+    let conn = open_reader(db_path).map_err(|e| e.to_string())?;
+    let roots = list_roots(&conn).map_err(|e| e.to_string())?;
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let tuples: Vec<(i64, String)> = roots
+        .iter()
+        .map(|root| (root.id, root.path.clone()))
+        .collect();
+    let online: Vec<bool> = roots
+        .iter()
+        .map(|root| Path::new(&root.path).is_dir())
+        .collect();
+    enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, thumbs)
+        .map_err(|e| e.message)?;
+    drop(conn);
+    track_background_thumbs(thumbs, scan);
     Ok(())
 }
 
@@ -375,6 +424,9 @@ async fn add_root(state: State<'_, AppState>, path: String) -> Result<RootInfo, 
 
 #[tauri::command]
 fn rescan(state: State<'_, AppState>) -> bool {
+    // A manual Rescan also clears transient thumbnail-failure backoff so the
+    // queue rebuild after the scan retries failed rows immediately.
+    state.thumbs.clear_retry_backoff();
     trigger_scan(
         state.db_path.clone(),
         state.thumbs.clone(),
@@ -453,9 +505,12 @@ async fn ensure_thumbnail(state: State<'_, AppState>, id: i64) -> Result<String,
     let thumbs = state.thumbs.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        let (src, size, mtime) = image_source(&conn, id)
+        let (src, size, mtime, state) = image_source_with_state(&conn, id)
             .map_err(|e| e.message)?
             .ok_or_else(|| "Image not found".to_string())?;
+        if state == "error" {
+            return Err("Image metadata could not be read; thumbnail skipped".into());
+        }
         let path = thumbs.ensure_thumbnail(id, &src, size, mtime)?;
         Ok(path.to_string_lossy().to_string())
     })
@@ -469,9 +524,12 @@ async fn ensure_preview(state: State<'_, AppState>, id: i64) -> Result<String, S
     let thumbs = state.thumbs.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        let (src, size, mtime) = image_source(&conn, id)
+        let (src, size, mtime, state) = image_source_with_state(&conn, id)
             .map_err(|e| e.message)?
             .ok_or_else(|| "Image not found".to_string())?;
+        if state == "error" {
+            return Err("Image metadata could not be read; preview skipped".into());
+        }
         let path = thumbs.ensure_preview(id, &src, size, mtime)?;
         Ok(path.to_string_lossy().to_string())
     })
@@ -764,8 +822,25 @@ pub fn run() {
             app.manage(state);
 
             let no_autoscan = std::env::var("MEIRAI_LENS_NO_AUTOSCAN").ok().as_deref() == Some("1");
-            if !roots.is_empty() && !no_autoscan {
-                trigger_scan(db_path, thumbs, scan);
+            if !roots.is_empty() {
+                if no_autoscan {
+                    // M1-12: even without a startup catalog scan, resume the
+                    // low-priority background thumbnail queue for catalog rows
+                    // lacking cache files.
+                    let db_path = db_path.clone();
+                    let thumbs = thumbs.clone();
+                    let scan = scan.clone();
+                    std::thread::Builder::new()
+                        .name("afb-thumb-resume".into())
+                        .spawn(move || {
+                            if let Err(err) = resume_background_queue(&db_path, &thumbs, &scan) {
+                                eprintln!("MeirAI Lens: thumbnail queue resume failed: {err}");
+                            }
+                        })
+                        .ok();
+                } else {
+                    trigger_scan(db_path, thumbs, scan);
+                }
             }
             Ok(())
         })

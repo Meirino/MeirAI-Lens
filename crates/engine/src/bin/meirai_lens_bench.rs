@@ -5,6 +5,7 @@
 //!       [--thumb-sample all|N] [--sweep-n 240|0] [--preview-n 48] [--workers N]
 //!       [--skip-thumbs]
 //!   meirai-lens-bench seed-app --root <dir> --data-dir <dir> [--workers 12] [--no-thumbs]
+//!   meirai-lens-bench queue-build --db <catalog.sqlite> --cache <dir> [--workers 1]
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -687,6 +688,30 @@ fn seed_app(root: &str, data_dir: &Path, workers: usize, with_thumbs: bool) -> R
     Ok(())
 }
 
+/// Measure how long the startup thumbnail queue rebuild takes for an existing
+/// catalog. `--cache` is the cache directory to check: point at a fresh
+/// directory to queue every online image, or at an existing cache to measure
+/// the all-cached skip path. Run with `--workers 1` for a low-noise baseline.
+fn queue_build(db: &str, cache_dir: &Path, workers: usize) -> Result<(), String> {
+    let conn = open_reader(Path::new(db)).map_err(|e| e.to_string())?;
+    let roots = list_roots(&conn).map_err(|e| e.to_string())?;
+    let tuples: Vec<(i64, String)> = roots.iter().map(|r| (r.id, r.path.clone())).collect();
+    let online: Vec<bool> = roots.iter().map(|r| r.online).collect();
+    let total = meirai_lens_engine::db::total_images(&conn).map_err(|e| e.to_string())?;
+    let thumbs = ThumbService::new(cache_dir.to_path_buf(), workers);
+    let started = Instant::now();
+    let queued = enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, &thumbs)
+        .map_err(|e| e.message)?;
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "queue-build: db={db} rows={total} queued={queued} skipped_cached={} elapsed_ms={:.2} workers={workers}",
+        total.saturating_sub(queued as i64),
+        elapsed
+    );
+    drop(thumbs);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -695,7 +720,7 @@ fn parse_args() -> (String, Vec<(String, String)>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: meirai-lens-bench <all|seed-app> --root <dir> [--out <dir>] [--data-dir <dir>] [options]"
+            "usage: meirai-lens-bench <all|seed-app> --root <dir> [--out <dir>] [--data-dir <dir>] [options]\n       meirai-lens-bench queue-build --db <catalog.sqlite> --cache <dir> [--workers 1]"
         );
         std::process::exit(2);
     }
@@ -730,6 +755,19 @@ fn opt(opts: &[(String, String)], key: &str) -> Option<String> {
 
 fn main() {
     let (cmd, opts) = parse_args();
+    if cmd == "queue-build" {
+        let db = opt(&opts, "db").expect("--db is required for queue-build");
+        let cache =
+            PathBuf::from(opt(&opts, "cache").expect("--cache is required for queue-build"));
+        let workers: usize = opt(&opts, "workers")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        if let Err(e) = queue_build(&db, &cache, workers) {
+            eprintln!("queue-build failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let root = opt(&opts, "root").expect("--root is required");
     if cmd == "seed-app" {
         let data_dir =

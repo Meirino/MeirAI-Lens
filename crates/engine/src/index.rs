@@ -6,12 +6,13 @@
 //! root, which keeps favorites and offline roots intact.
 
 use crate::db::now_ms;
+use crate::generator::classify_generator;
 use crate::metadata::{extract_metadata, inspect_file, ImageFormat, PARSER_VERSION};
 use crate::model::{
     ImageCard, ImageDetail, MetaPair, RawBlockInfo, RawMetadataResponse, ScanStatus,
 };
 use crate::search::SearchError;
-use crate::thumbs::ThumbService;
+use crate::thumbs::{EnqueueOutcome, ThumbService};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -354,15 +355,17 @@ fn index_one(
         .and_then(|s| s.trim().parse::<i64>().ok());
     let extra = metadata.searchable_extra_text();
     let extra_json = serde_json::to_string(&metadata.extras).unwrap_or_else(|_| "[]".into());
+    let classification = classify_generator(&metadata, &blocks);
 
     let id: i64 = conn.query_row(
         "INSERT INTO images(
             root_id, rel_path, filename, folder, ext, format, size_bytes, mtime_ns, created_ns,
             width, height, source, metadata_state, parser_version, indexed_at, missing, raw_blocks,
             prompt, negative, model, model_hash, vae, sampler, scheduler, steps, cfg_scale,
-            seed_text, seed_num, clip_skip, extra, extra_json)
+            seed_text, seed_num, clip_skip, extra, extra_json,
+            generator, generator_confidence, generator_evidence)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16,
-                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
          ON CONFLICT(root_id, rel_path) DO UPDATE SET
             filename=excluded.filename, folder=excluded.folder, ext=excluded.ext, format=excluded.format,
             size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, created_ns=excluded.created_ns,
@@ -373,7 +376,9 @@ fn index_one(
             model_hash=excluded.model_hash, vae=excluded.vae, sampler=excluded.sampler,
             scheduler=excluded.scheduler, steps=excluded.steps, cfg_scale=excluded.cfg_scale,
             seed_text=excluded.seed_text, seed_num=excluded.seed_num, clip_skip=excluded.clip_skip,
-            extra=excluded.extra, extra_json=excluded.extra_json
+            extra=excluded.extra, extra_json=excluded.extra_json,
+            generator=excluded.generator, generator_confidence=excluded.generator_confidence,
+            generator_evidence=excluded.generator_evidence
          RETURNING id",
         params![
             root_id,
@@ -406,6 +411,9 @@ fn index_one(
             metadata.clip_skip,
             extra,
             extra_json,
+            classification.generator.as_str(),
+            classification.confidence.as_str(),
+            classification.evidence,
         ],
         |r| r.get(0),
     )?;
@@ -421,8 +429,17 @@ fn format_from_ext(ext: &str) -> String {
     .into()
 }
 
-/// Queue a low-priority background thumbnail for every online image that does
-/// not yet have a cache file. Streams rows, so memory stays flat at 500k.
+/// Rebuild the low-priority background thumbnail queue from online catalog
+/// rows that lack a cache file. Used at startup (to resume a fill interrupted
+/// by closing the app) and after each scan. Streams rows so memory stays flat
+/// at 500k.
+///
+/// Rows with `metadata_state='error'` are never enqueued (their files already
+/// failed container parsing; they stay visible in the catalog/UI). Cache hits
+/// are skipped without locking; rows already queued (including high-priority
+/// viewport work) are deduplicated by the thumbnail service; rows in
+/// transient-failure backoff are skipped until their backoff expires or their
+/// file fingerprint changes.
 pub fn enqueue_background_thumbs(
     conn: &Connection,
     roots: &[(i64, String)],
@@ -433,7 +450,9 @@ pub fn enqueue_background_thumbs(
     let mut queued = 0usize;
     let mut stmt = conn.prepare(
         "SELECT i.id, i.root_id, i.rel_path, i.size_bytes, i.mtime_ns
-         FROM images i WHERE i.missing=0 ORDER BY i.mtime_ns DESC, i.id DESC",
+         FROM images i
+         WHERE i.missing=0 AND i.metadata_state!='error'
+         ORDER BY i.mtime_ns DESC, i.id DESC",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -454,8 +473,10 @@ pub fn enqueue_background_thumbs(
         if dst.is_file() {
             continue;
         }
-        thumbs.enqueue_background(id, &abs, size, mtime)?;
-        queued += 1;
+        match thumbs.enqueue_background(id, &abs, size, mtime)? {
+            EnqueueOutcome::Queued => queued += 1,
+            EnqueueOutcome::AlreadyQueued | EnqueueOutcome::Cached | EnqueueOutcome::Backoff => {}
+        }
     }
     Ok(queued)
 }
@@ -488,20 +509,30 @@ pub fn get_card(conn: &Connection, id: i64) -> Result<Option<ImageCard>, SearchE
     Ok(card)
 }
 
+/// Resolve the on-disk source path, fingerprint and metadata state for an
+/// image row. Callers generating thumbnails use this to skip
+/// `metadata_state='error'` rows without enqueueing a guaranteed-failing job.
+pub fn image_source_with_state(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(PathBuf, i64, i64, String)>, SearchError> {
+    let row: Option<(String, String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT r.path, i.rel_path, i.size_bytes, i.mtime_ns, i.metadata_state
+             FROM images i JOIN roots r ON r.id=i.root_id WHERE i.id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(root, rel, size, mtime, state)| (path_to_abs(&root, &rel), size, mtime, state)))
+}
+
 /// Resolve the on-disk source path and fingerprint for an image row.
 pub fn image_source(
     conn: &Connection,
     id: i64,
 ) -> Result<Option<(PathBuf, i64, i64)>, SearchError> {
-    let row: Option<(String, String, i64, i64)> = conn
-        .query_row(
-            "SELECT r.path, i.rel_path, i.size_bytes, i.mtime_ns
-             FROM images i JOIN roots r ON r.id=i.root_id WHERE i.id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    Ok(row.map(|(root, rel, size, mtime)| (path_to_abs(&root, &rel), size, mtime)))
+    Ok(image_source_with_state(conn, id)?.map(|(path, size, mtime, _state)| (path, size, mtime)))
 }
 
 pub fn get_image_detail(conn: &Connection, id: i64) -> Result<Option<ImageDetail>, SearchError> {
