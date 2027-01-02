@@ -354,6 +354,51 @@ def main():
         and c.eval("document.documentElement.dataset.theme") == "catppuccin-mocha",
         "Settings Appearance shows the typed default theme preference and applies its theme attribute",
     )
+    theme_checks = [
+        ("catppuccin-latte", "Catppuccin Latte", "#eff1f5", "#ccd0da", "#4c4f69", "#7287fd"),
+        ("catppuccin-mocha", "Catppuccin Mocha", "#1e1e2e", "#313244", "#cdd6f4", "#b4befe"),
+        ("solarized-light", "Solarized Light", "#fdf6e3", "#eee8d5", "#657b83", "#268bd2"),
+        ("solarized-dark", "Solarized Dark", "#002b36", "#073642", "#839496", "#268bd2"),
+        ("rose-pine-dawn", "Rosé Pine Dawn", "#faf4ed", "#fffaf3", "#575279", "#907aa9"),
+        ("rose-pine-main", "Rosé Pine Main", "#191724", "#1f1d2e", "#e0def4", "#c4a7e7"),
+        ("gruvbox-light", "Gruvbox Light", "#fbf1c7", "#ebdbb2", "#3c3836", "#689d6a"),
+        ("gruvbox-dark", "Gruvbox Dark", "#282828", "#3c3836", "#ebdbb2", "#8ec07c"),
+        ("tokyo-night-day", "Tokyo Night Day", "#e1e2e7", "#d0d5e3", "#3760bf", "#2e7de9"),
+        ("tokyo-night-night", "Tokyo Night Night", "#1a1b26", "#24283b", "#c0caf5", "#7aa2f7"),
+        ("github-light", "GitHub Light", "#fff", "#f6f8fa", "#1f2328", "#0969da"),
+        ("github-dark", "GitHub Dark", "#0d1117", "#161b22", "#e6edf3", "#2f81f7"),
+        ("nord-snow-storm", "Nord Snow Storm", "#eceff4", "#e5e9f0", "#2e3440", "#5e81ac"),
+        ("nord-polar-night", "Nord Polar Night", "#2e3440", "#3b4252", "#e5e9f0", "#88c0d0"),
+    ]
+    check(
+        c.eval("document.querySelectorAll('.theme-option').length") == 14
+        and c.eval("document.querySelectorAll('.theme-family').length") == 7,
+        "Settings theme picker groups 7 families with 14 light/dark options",
+    )
+    for theme_id, label, bg, surface, text, interactive in theme_checks:
+        c.eval(
+            "[...document.querySelectorAll('.theme-option')].find(b => b.getAttribute('aria-label') === %s).click(); true"
+            % json.dumps(label + " theme")
+        )
+        c.wait_for(
+            "document.documentElement.dataset.theme === %s && "
+            "getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim() === %s && "
+            "getComputedStyle(document.documentElement).getPropertyValue('--surface').trim() === %s && "
+            "getComputedStyle(document.documentElement).getPropertyValue('--text').trim() === %s && "
+            "getComputedStyle(document.documentElement).getPropertyValue('--interactive').trim() === %s"
+            % (json.dumps(theme_id), json.dumps(bg), json.dumps(surface), json.dumps(text), json.dumps(interactive)),
+            5,
+        )
+    check(True, "all 14 explicit themes apply exact chart canvas/surface/text/accent tokens")
+    c.eval(
+        "[...document.querySelectorAll('.theme-option')].find(b => b.getAttribute('aria-label') === 'Catppuccin Mocha theme').click(); true"
+    )
+    c.wait_for(
+        "document.documentElement.dataset.theme === 'catppuccin-mocha' && "
+        "window.__TAURI_INTERNALS__.invoke('get_settings_cmd').then(s => s.theme === 'catppuccin-mocha')",
+        8,
+    )
+    check(True, "theme choice persists to the catalog and restores Catppuccin Mocha")
     c.eval("[...document.querySelectorAll('.settings-dialog .density-btn')].find(b => b.getAttribute('aria-label') === 'Large cards').click(); true")
     c.wait_for(
         "document.querySelector('.settings-dialog .density-btn[aria-label=\"Large cards\"]').getAttribute('aria-pressed') === 'true'",

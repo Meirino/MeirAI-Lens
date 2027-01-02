@@ -41,6 +41,254 @@ export const THEME_LABELS: Record<ThemeId, string> = {
   "nord-polar-night": "Nord Polar Night",
 };
 
+export interface ThemeOption {
+  id: ThemeId;
+  label: string;
+  variant: string;
+  mode: "light" | "dark";
+  preview: {
+    canvas: string;
+    surface: string;
+    text: string;
+    interactive: string;
+    accent: string;
+  };
+}
+
+export interface ThemeFamily {
+  id: string;
+  name: string;
+  options: readonly [ThemeOption, ThemeOption];
+}
+
+/** Exact reference-chart colors used for the picker previews. */
+export const THEME_FAMILIES: readonly ThemeFamily[] = [
+  {
+    id: "catppuccin",
+    name: "Catppuccin",
+    options: [
+      {
+        id: "catppuccin-latte",
+        label: "Catppuccin Latte",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#eff1f5",
+          surface: "#ccd0da",
+          text: "#4c4f69",
+          interactive: "#7287fd",
+          accent: "#8839ef",
+        },
+      },
+      {
+        id: "catppuccin-mocha",
+        label: "Catppuccin Mocha",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#1e1e2e",
+          surface: "#313244",
+          text: "#cdd6f4",
+          interactive: "#b4befe",
+          accent: "#cba6f7",
+        },
+      },
+    ],
+  },
+  {
+    id: "solarized",
+    name: "Solarized",
+    options: [
+      {
+        id: "solarized-light",
+        label: "Solarized Light",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#fdf6e3",
+          surface: "#eee8d5",
+          text: "#657b83",
+          interactive: "#268bd2",
+          accent: "#2aa198",
+        },
+      },
+      {
+        id: "solarized-dark",
+        label: "Solarized Dark",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#002b36",
+          surface: "#073642",
+          text: "#839496",
+          interactive: "#268bd2",
+          accent: "#2aa198",
+        },
+      },
+    ],
+  },
+  {
+    id: "rose-pine",
+    name: "Rosé Pine",
+    options: [
+      {
+        id: "rose-pine-dawn",
+        label: "Rosé Pine Dawn",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#faf4ed",
+          surface: "#fffaf3",
+          text: "#575279",
+          interactive: "#907aa9",
+          accent: "#d7827e",
+        },
+      },
+      {
+        id: "rose-pine-main",
+        label: "Rosé Pine Main",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#191724",
+          surface: "#1f1d2e",
+          text: "#e0def4",
+          interactive: "#c4a7e7",
+          accent: "#ebbcba",
+        },
+      },
+    ],
+  },
+  {
+    id: "gruvbox",
+    name: "Gruvbox",
+    options: [
+      {
+        id: "gruvbox-light",
+        label: "Gruvbox Light",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#fbf1c7",
+          surface: "#ebdbb2",
+          text: "#3c3836",
+          interactive: "#689d6a",
+          accent: "#d65d0e",
+        },
+      },
+      {
+        id: "gruvbox-dark",
+        label: "Gruvbox Dark",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#282828",
+          surface: "#3c3836",
+          text: "#ebdbb2",
+          interactive: "#8ec07c",
+          accent: "#fe8019",
+        },
+      },
+    ],
+  },
+  {
+    id: "tokyo-night",
+    name: "Tokyo Night",
+    options: [
+      {
+        id: "tokyo-night-day",
+        label: "Tokyo Night Day",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#e1e2e7",
+          surface: "#d0d5e3",
+          text: "#3760bf",
+          interactive: "#2e7de9",
+          accent: "#7847bd",
+        },
+      },
+      {
+        id: "tokyo-night-night",
+        label: "Tokyo Night Night",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#1a1b26",
+          surface: "#24283b",
+          text: "#c0caf5",
+          interactive: "#7aa2f7",
+          accent: "#bb9af7",
+        },
+      },
+    ],
+  },
+  {
+    id: "github",
+    name: "GitHub",
+    options: [
+      {
+        id: "github-light",
+        label: "GitHub Light",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#ffffff",
+          surface: "#f6f8fa",
+          text: "#1f2328",
+          interactive: "#0969da",
+          accent: "#8250df",
+        },
+      },
+      {
+        id: "github-dark",
+        label: "GitHub Dark",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#0d1117",
+          surface: "#161b22",
+          text: "#e6edf3",
+          interactive: "#2f81f7",
+          accent: "#a371f7",
+        },
+      },
+    ],
+  },
+  {
+    id: "nord",
+    name: "Nord",
+    options: [
+      {
+        id: "nord-snow-storm",
+        label: "Nord Snow Storm",
+        variant: "Light",
+        mode: "light",
+        preview: {
+          canvas: "#eceff4",
+          surface: "#e5e9f0",
+          text: "#2e3440",
+          interactive: "#5e81ac",
+          accent: "#88c0d0",
+        },
+      },
+      {
+        id: "nord-polar-night",
+        label: "Nord Polar Night",
+        variant: "Dark",
+        mode: "dark",
+        preview: {
+          canvas: "#2e3440",
+          surface: "#3b4252",
+          text: "#e5e9f0",
+          interactive: "#88c0d0",
+          accent: "#5e81ac",
+        },
+      },
+    ],
+  },
+];
+
 export const CARD_DENSITY_OPTIONS: ReadonlyArray<{
   key: CardDensity;
   label: string;

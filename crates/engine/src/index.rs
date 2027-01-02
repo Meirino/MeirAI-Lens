@@ -699,18 +699,27 @@ fn write_prepared_row(
     let id: i64 = conn.query_row(
         "INSERT INTO images(
             root_id, rel_path, filename, folder, ext, format, size_bytes, mtime_ns, created_ns,
-            width, height, source, metadata_state, parser_version, indexed_at, missing, raw_blocks,
+            width, height, source, metadata_state, parser_version, indexed_at, missing, hidden,
+            spoiled, raw_blocks,
             prompt, negative, model, model_hash, vae, sampler, scheduler, steps, cfg_scale,
             seed_text, seed_num, clip_skip, extra, extra_json,
             generator, generator_confidence, generator_evidence)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16,
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0,
+                 CASE WHEN EXISTS (
+                    SELECT 1 FROM hidden_folders hf
+                    WHERE hf.root_id=?1
+                      AND (hf.rel_path=?4
+                           OR substr(?4, 1, length(hf.rel_path) + 1) = hf.rel_path || '/')
+                 ) THEN 1 ELSE 0 END,
+                 0, ?16,
                  ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
          ON CONFLICT(root_id, rel_path) DO UPDATE SET
             filename=excluded.filename, folder=excluded.folder, ext=excluded.ext, format=excluded.format,
             size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, created_ns=excluded.created_ns,
             width=excluded.width, height=excluded.height, source=excluded.source,
             metadata_state=excluded.metadata_state, parser_version=excluded.parser_version,
-            indexed_at=excluded.indexed_at, missing=0, raw_blocks=excluded.raw_blocks,
+            indexed_at=excluded.indexed_at, missing=0, hidden=excluded.hidden,
+            raw_blocks=excluded.raw_blocks,
             prompt=excluded.prompt, negative=excluded.negative, model=excluded.model,
             model_hash=excluded.model_hash, vae=excluded.vae, sampler=excluded.sampler,
             scheduler=excluded.scheduler, steps=excluded.steps, cfg_scale=excluded.cfg_scale,
@@ -1023,7 +1032,7 @@ pub fn enqueue_background_thumbs(
     let mut stmt = conn.prepare(
         "SELECT i.id, i.root_id, i.rel_path, i.size_bytes, i.mtime_ns
          FROM images i
-         WHERE i.missing=0 AND i.metadata_state!='error'
+         WHERE i.missing=0 AND i.hidden=0 AND i.metadata_state!='error'
          ORDER BY i.mtime_ns DESC, i.id DESC",
     )?;
     let mut rows = stmt.query([])?;
@@ -1059,9 +1068,9 @@ pub fn get_card(conn: &Connection, id: i64) -> Result<Option<ImageCard>, SearchE
         .query_row(
             "SELECT i.id, i.filename, i.folder, i.width, i.height,
                     CASE WHEN f.image_id IS NULL THEN 0 ELSE 1 END,
-                    i.source, i.size_bytes, i.mtime_ns
+                    i.source, i.size_bytes, i.mtime_ns, i.spoiled
              FROM images i LEFT JOIN favorites f ON f.image_id=i.id
-             WHERE i.id=?1 AND i.missing=0",
+             WHERE i.id=?1 AND i.missing=0 AND i.hidden=0",
             params![id],
             |row| {
                 Ok(ImageCard {
@@ -1074,6 +1083,7 @@ pub fn get_card(conn: &Connection, id: i64) -> Result<Option<ImageCard>, SearchE
                     source: row.get(6)?,
                     size_bytes: row.get(7)?,
                     mtime_ms: row.get::<_, i64>(8)? / 1_000_000,
+                    spoiled: row.get::<_, i64>(9)? != 0,
                 })
             },
         )
@@ -1091,7 +1101,7 @@ pub fn image_source_with_state(
     let row: Option<(String, String, i64, i64, String)> = conn
         .query_row(
             "SELECT r.path, i.rel_path, i.size_bytes, i.mtime_ns, i.metadata_state
-             FROM images i JOIN roots r ON r.id=i.root_id WHERE i.id=?1",
+             FROM images i JOIN roots r ON r.id=i.root_id WHERE i.id=?1 AND i.hidden=0",
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
@@ -1115,11 +1125,11 @@ pub fn get_image_detail(conn: &Connection, id: i64) -> Result<Option<ImageDetail
                     CASE WHEN f.image_id IS NULL THEN 0 ELSE 1 END, i.missing, i.metadata_state,
                     i.source, i.prompt, i.negative, i.model, i.model_hash, i.vae, i.sampler,
                     i.scheduler, i.steps, i.cfg_scale, i.seed_text, i.clip_skip, i.extra_json,
-                    i.generator, i.generator_confidence, i.generator_evidence
+                    i.generator, i.generator_confidence, i.generator_evidence, i.spoiled
              FROM images i
              JOIN roots r ON r.id=i.root_id
              LEFT JOIN favorites f ON f.image_id=i.id
-             WHERE i.id=?1",
+             WHERE i.id=?1 AND i.hidden=0",
             params![id],
             |r| {
                 let root_path: String = r.get(2)?;
@@ -1150,6 +1160,7 @@ pub fn get_image_detail(conn: &Connection, id: i64) -> Result<Option<ImageDetail
                     width: r.get(11)?,
                     height: r.get(12)?,
                     favorite: r.get::<_, i64>(13)? != 0,
+                    spoiled: r.get::<_, i64>(32)? != 0,
                     missing: r.get::<_, i64>(14)? != 0,
                     metadata_state: r.get(15)?,
                     source: r.get(16)?,

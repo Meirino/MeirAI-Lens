@@ -7,7 +7,7 @@
 use meirai_lens_engine::db::{
     self, add_root as db_add_root, favorite_count, image_ids_for_root, list_roots,
     list_saved_filters, load_settings, open_catalog, open_reader, remove_root, save_filter,
-    set_favorite, set_root_online, store_settings, total_images,
+    set_favorite, set_root_online, set_spoiler, store_settings, total_images,
 };
 use meirai_lens_engine::index::{
     backfill_stale_metadata, enqueue_background_thumbs, get_image_detail, image_source,
@@ -937,6 +937,21 @@ async fn save_filter_cmd(
 }
 
 #[tauri::command]
+async fn set_spoiler_cmd(
+    state: State<'_, AppState>,
+    id: i64,
+    spoiled: bool,
+) -> Result<bool, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
+        set_spoiler(&conn, id, spoiled).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn delete_filter_cmd(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let db_path = state.db_path.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
@@ -1259,6 +1274,7 @@ pub fn run() {
             get_image_detail_cmd,
             raw_metadata,
             set_favorite_cmd,
+            set_spoiler_cmd,
             set_visible_images,
             ensure_thumbnail,
             ensure_preview,

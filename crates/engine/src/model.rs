@@ -13,6 +13,7 @@ pub struct ImageCard {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub favorite: bool,
+    pub spoiled: bool,
     pub source: Option<String>,
     pub size_bytes: i64,
     pub mtime_ms: i64,
@@ -51,6 +52,7 @@ pub struct ImageDetail {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub favorite: bool,
+    pub spoiled: bool,
     pub missing: bool,
     pub metadata_state: String,
     pub source: Option<String>,
@@ -140,6 +142,17 @@ pub struct RemovedRoot {
     pub id: i64,
     pub path: String,
     pub removed_images: u64,
+}
+
+/// Result of hiding or unhiding a root-relative subfolder subtree.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderVisibilityChange {
+    pub root_id: i64,
+    pub rel_path: String,
+    pub hidden: bool,
+    /// Number of image rows whose visibility changed in this operation.
+    pub changed_images: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

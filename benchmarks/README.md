@@ -30,7 +30,7 @@ Every row has the same columns. Leave a field blank when that metric was not mea
 | `app_version` | `Cargo.toml` / package version used for the run |
 | `parser_version` | `PARSER_VERSION` in `crates/engine/src/metadata.rs` |
 | `label` | Benchmark `--label` or descriptive run label |
-| `kind` | `all`, `seed-app`, `scan-sweep`, `queue-build`, `cache-prune`, or `tti` (`scan-sweep` is a fresh `seed-app --no-thumbs --scan-workers N` metadata scan used for worker-count comparison; `cache-prune` is `meirai-lens-bench prune-cache`) |
+| `kind` | `all`, `seed-app`, `scan-sweep`, `queue-build`, `cache-prune`, `schema-migration`, `hide-folder`, or `tti` (`scan-sweep` is a fresh `seed-app --no-thumbs --scan-workers N` metadata scan used for worker-count comparison; `cache-prune` is `meirai-lens-bench prune-cache`; `schema-migration` is `meirai-lens-bench migrate-catalog`; `hide-folder` is `meirai-lens-bench hide-folder`/`--unhide`) |
 | `library` | `fast_ssd` or `cold_hdd` |
 | `disk` | `ssd` or `hdd` |
 | `image_count` | Supported images seen by the run |
@@ -51,6 +51,9 @@ Every row has the same columns. Leave a field blank when that metric was not mea
 | `search_text_p95_ms` | `text_broad_masterpiece` p95 in ms |
 | `tti_s` | Time-to-interactive: first gallery cards rendered in the release app over CDP, in seconds (median where multiple probes exist; range in `notes`) |
 | `prune_ms` | Cache prune pass wall time in ms (`cache-prune` rows; see `notes` for scanned/removed counts and budget) |
+| `migrate_ms` | Catalog schema v3→v4 migration wall time in ms (`schema-migration` rows; see `notes` for catalog size change) |
+| `hide_ms` | Time to hide a subfolder subtree in ms (`hide-folder` rows; see `notes` for image count) |
+| `unhide_ms` | Time to unhide that same subfolder subtree in ms (`hide-folder` rows) |
 | `notes` | Run-specific caveats and measurement details |
 | `raw_results` | Local path to `results.json` or log under `bench-out/` |
 
@@ -66,6 +69,7 @@ The initial ledger records the existing real-data baselines:
 - **Phase 1 seed/warm/queue/TTI**: fresh and warm `seed-app` scans (fast/cold), `queue-build` fresh/cached (fast) and fresh (cold), and release-app TTI probes (fast/cold).
 - **M1-07/M1-09 scan pipeline** (`b708f5b`, app `0.2.8`, parser `3`): `scan-sweep` worker sweep on fast SSD (1/2/4/6/8 workers) and cold HDD (2/4 sweep, final 2-worker chunked pass), unchanged-start scan rows for both libraries, and a new fast `all` run at the default 2 scan workers. The cold HDD rows are intentionally marked mixed/seek-thrash in `notes`; see `docs/phase-1-report.md` for the full comparison.
 - **M1-13/M1-14 Phase 1 final** (`979068a`, tag `v0.2.14`, app `0.2.14`, parser `3`): final fast/cold `all` runs (generator coverage, search, thumbnails), unchanged-start rows, queue-build fresh/cached, and `cache-prune` timings under budget (16.47 ms) and an over-budget 1 MiB copy (179.95 ms). `docs/phase-1-report.md` has the full comparison and the HDD/search regression notes.
+- **M5 pre-release candidate** (`v0.6.4-rc.1`, app `0.6.4-rc.1`, parser `3`): real-catalog copy runs for schema v3→v4 migration (fast 12.64 ms / cold 75.78 ms), recursive hide/unhide (fast `Persona` 265 images 8.26/8.55 ms; cold `stable diffusion local` 9,351 images 247.82/273.84 ms; cold `ComfyUI/Persona` 2,915 images 96.52/89.19 ms), and search-before/after comparisons in `CHANGELOG.md`. No FTS or user-file I/O during hide/unhide.
 
 ## Adding a new run
 

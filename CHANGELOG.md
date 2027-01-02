@@ -3,7 +3,12 @@
 All notable changes to MeirAI Lens are documented here. Releases follow the
 `0.<GitHub milestone number>.<completed issues on that milestone>` scheme.
 
-## Unreleased
+## v0.6.4-rc.1 — 2027-01-02
+
+Milestone 5 pre-release candidate (GitHub milestone #6; M5-01–M5-04 complete,
+4 issues). Themes, hidden-subfolder filtering and spoiler persistence are
+included; the folder-tree UI, spoiler card UI and final benchmark/docs pass
+remain in M5-05–M5-07.
 
 ### Added
 
@@ -18,15 +23,59 @@ All notable changes to MeirAI Lens are documented here. Releases follow the
 - Preferences are mirrored in a versioned local-storage snapshot read before
   first paint; legacy `meirai-lens.density` and `meirai-lens.sidebarExpanded`
   keys migrate automatically to the typed store and catalog `settings` table.
+- **14 explicit CSS themes (M5-02):** Catppuccin Latte/Mocha, Solarized
+  Light/Dark, Rosé Pine Dawn/Main, Gruvbox Light/Dark, Tokyo Night Day/Night,
+  GitHub Light/Dark and Nord Snow Storm/Polar Night. Settings → Appearance now
+  shows the grouped family picker with exact chart-colour previews; theme
+  switching updates `data-theme`/CSS variables only and persists immediately.
+  All hardcoded UI colours were replaced by theme tokens (surfaces, sidebar,
+  scrollbars, dialogs, overlays, raw viewer, toasts, skeletons, danger states).
+- **Schema v4 hidden-folder and spoiler model (M5-03):** adds
+  `hidden_folders(root_id, rel_path, created_at)` with root cascade,
+  `images.hidden`/`images.spoiled`, hidden-aware browse indexes and
+  root+folder index. Hide/unhide support recursive root-relative subtrees,
+  nested explicit rules (child stays hidden after parent unhide), normalised
+  paths, and preserve catalog metadata/favorites/caches; scans inherit hidden
+  state for new files inside hidden folders. `set_spoiler` persists per-image
+  spoiler flags (surviving rescans) and card/detail projections expose
+  `spoiled`; Tauri exposes `set_spoiler_cmd`.
+- **Hidden-folder filtering (M5-04):** gallery/search/FTS queries, result
+  counts, favorite count, root counts, card/detail/source lookups and the
+  background thumbnail queue all exclude hidden rows while preserving their
+  favorites, metadata and cached thumbnails for instant unhide.
+- Benchmark harness additions: `migrate-catalog`, `hide-folder`, and
+  `search-bench --plans` (prints `EXPLAIN QUERY PLAN` for browse/text/filter).
 
 ### Verification
 
-- `cargo test --workspace`: 69 tests passed (new typed-settings validation and
-  round-trip test).
+- `cargo test --workspace`: **72 tests passed** (typed settings validation;
+  new `folder_visibility` suite covers v3→v4 migration with preserved user data
+  and FTS integrity, recursive/nested hide rules, sibling/other-root isolation,
+  scan inheritance, hidden search/counts/thumbnail-queue filtering, spoiler
+  persistence across rescans, and root-removal cleanup).
 - `npm.cmd run build`: passed.
-- `scripts/ui_smoke.py`: 41 checks passed against the release executable,
-  including Settings open/close, auto-save, Folders root actions, About, and
-  `Ctrl+,` persistence; legacy localStorage migration verified with a CDP probe.
+- `cargo fmt --all -- --check`: clean.
+- `scripts/ui_smoke.py`: **44 checks passed** against the v0.6.4-rc.1 release
+  executable, including all 14 themes applying exact chart
+  canvas/surface/text/accent tokens and persisting the selected theme; a CDP
+  probe also verified `set_spoiler_cmd` round-trips through card/detail values.
+
+### Real-library pre-release benchmarks (copies of real catalogs)
+
+- **v3→v4 migration:** fast 1,341-image catalog **12.64 ms** (6.2→6.4 MB);
+  cold 22,491-image catalog **75.78 ms** (67.0→68.6 MB).
+- **Hide/unhide:** fast `Persona` (265 images) **8.26 / 8.55 ms**; cold
+  `stable diffusion local` (9,351 images) **247.82 / 273.84 ms**; cold
+  `ComfyUI/Persona` (2,915 images) **96.52 / 89.19 ms**. No FTS or file I/O.
+- **Search vs M1-14 (`search-bench` reruns):**
+  - Fast: browse p50 0.22 ms (was 0.19), broad text 1.25 ms (was 1.03),
+    common model 1.30–1.33 ms, rare model 0.63–0.65 ms.
+  - Cold: browse p50 1.02–1.07 ms (was 0.89), broad text 7.45–7.53 ms
+    (was 6.66–6.81), common model 3.40–3.55 ms (was 3.04–3.05), rare model
+    0.85–0.88 ms (was 0.87).
+  - Browse/filter plans use `idx_images_browse_old_visible`; text queries keep
+    the two-phase FTS plan. The `hidden=0` predicate adds a small measurable
+    overhead (~0.6–0.9 ms cold broad text) but remains single-digit ms.
 
 ## v0.2.15 — 2026-12-30
 

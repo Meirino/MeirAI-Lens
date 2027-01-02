@@ -685,7 +685,7 @@ pub fn sqlite_version() -> &'static str {
 }
 
 const CARD_COLUMNS: &str = "i.id, i.filename, i.folder, i.width, i.height, \
-     CASE WHEN f.image_id IS NULL THEN 0 ELSE 1 END, i.source, i.size_bytes, i.mtime_ns";
+     CASE WHEN f.image_id IS NULL THEN 0 ELSE 1 END, i.source, i.size_bytes, i.mtime_ns, i.spoiled";
 
 const BM25_ORDER: &str =
     "bm25(images_fts, 8.0, 0.0, 4.0, 2.0, 1.0, 1.0, 2.5, 1.5, 1.0) ASC, i.id DESC";
@@ -907,7 +907,7 @@ fn build_sql_page(
     cursor: Option<&str>,
     limit: i64,
 ) -> Result<PageSql, SearchError> {
-    let mut where_sql = vec!["i.missing = 0".to_string()];
+    let mut where_sql = vec!["i.missing = 0 AND i.hidden = 0".to_string()];
     let mut params: Vec<Value> = Vec::new();
     if let Some(ex) = &compiled.exclude_only_fts {
         where_sql.push(
@@ -945,7 +945,7 @@ fn build_fts_ids_page(
     limit: i64,
 ) -> Result<PageSql, SearchError> {
     let mut where_sql = vec![
-        "i.missing = 0".to_string(),
+        "i.missing = 0 AND i.hidden = 0".to_string(),
         "images_fts MATCH ?".to_string(),
     ];
     let mut params: Vec<Value> = vec![Value::Text(fts.to_string())];
@@ -977,6 +977,7 @@ fn card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageCard> {
     let source: Option<String> = row.get(6)?;
     let size_bytes: i64 = row.get(7)?;
     let mtime_ns: i64 = row.get(8)?;
+    let spoiled: i64 = row.get(9)?;
     Ok(ImageCard {
         id,
         filename,
@@ -984,6 +985,7 @@ fn card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageCard> {
         width,
         height,
         favorite: favorite != 0,
+        spoiled: spoiled != 0,
         source,
         size_bytes,
         mtime_ms: mtime_ns / 1_000_000,
@@ -1026,15 +1028,17 @@ fn fetch_cards_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<ImageCard>, 
 /// count; every filtered or text query uses a `RESULT_COUNT_CAP` lower bound.
 fn compute_count(conn: &Connection, compiled: &CompiledQuery) -> Result<(u64, bool), SearchError> {
     if compiled.pure_browse {
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM images WHERE missing = 0", [], |r| {
-            r.get(0)
-        })?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM images WHERE missing = 0 AND hidden = 0",
+            [],
+            |r| r.get(0),
+        )?;
         return Ok((n.max(0) as u64, false));
     }
     let cap = RESULT_COUNT_CAP as i64;
     let (sql, params): (String, Vec<Value>) = if let Some(fts) = &compiled.required_fts {
         let mut where_sql = vec![
-            "i.missing = 0".to_string(),
+            "i.missing = 0 AND i.hidden = 0".to_string(),
             "images_fts MATCH ?".to_string(),
         ];
         let mut params: Vec<Value> = vec![Value::Text(fts.clone())];
@@ -1052,7 +1056,7 @@ fn compute_count(conn: &Connection, compiled: &CompiledQuery) -> Result<(u64, bo
             params,
         )
     } else {
-        let mut where_sql = vec!["i.missing = 0".to_string()];
+        let mut where_sql = vec!["i.missing = 0 AND i.hidden = 0".to_string()];
         let mut params: Vec<Value> = Vec::new();
         if let Some(ex) = &compiled.exclude_only_fts {
             where_sql.push(

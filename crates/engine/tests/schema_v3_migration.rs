@@ -336,7 +336,7 @@ fn v2_catalog_migrates_to_v3_with_generator_columns_index_and_intact_fts() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 
     let columns = image_columns(&conn);
     for name in ["generator", "generator_confidence", "generator_evidence"] {
@@ -533,7 +533,7 @@ fn parser_version_backfill_updates_generator_preserves_user_data_and_thumbnail_k
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     // Migration alone only sets defaults; generator values are backfilled by
     // the parser-version-triggered scan (no catalog wipe/recreate).

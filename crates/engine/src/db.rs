@@ -3,11 +3,13 @@
 //! Connections are cheap; the Tauri layer opens short-lived readers while the
 //! indexer owns the single writer. WAL keeps browsing responsive during scans.
 
-use crate::model::{AppSettings, RemovedRoot, RootInfo, SavedFilter, SortKey};
+use crate::model::{
+    AppSettings, FolderVisibilityChange, RemovedRoot, RootInfo, SavedFilter, SortKey,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS roots (
@@ -37,6 +39,8 @@ CREATE TABLE IF NOT EXISTS images (
     parser_version INTEGER NOT NULL,
     indexed_at INTEGER NOT NULL,
     missing INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    spoiled INTEGER NOT NULL DEFAULT 0,
     raw_blocks TEXT,
     prompt TEXT,
     negative TEXT,
@@ -60,7 +64,10 @@ CREATE TABLE IF NOT EXISTS images (
 
 CREATE INDEX IF NOT EXISTS idx_images_browse_new ON images(missing, mtime_ns DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_images_browse_old ON images(missing, mtime_ns ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_images_browse_new_visible ON images(missing, hidden, mtime_ns DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_images_browse_old_visible ON images(missing, hidden, mtime_ns ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_images_root ON images(root_id);
+CREATE INDEX IF NOT EXISTS idx_images_root_folder ON images(root_id, folder);
 CREATE INDEX IF NOT EXISTS idx_images_steps ON images(steps) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_seed ON images(seed_num) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_width ON images(width) WHERE missing = 0;
@@ -105,6 +112,13 @@ CREATE TABLE IF NOT EXISTS favorites (
     favorited_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS hidden_folders (
+    root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(root_id, rel_path)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS saved_filters (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -139,11 +153,11 @@ pub fn open_catalog(path: &Path) -> rusqlite::Result<Connection> {
              DROP TABLE IF EXISTS images_fts;",
         )?;
     }
-    // Schema v3 adds generator-origin columns and their index. Existing
-    // catalogs get the columns through ALTER TABLE before SCHEMA creates the
-    // index; rows, FTS content, favorites and settings are preserved in place.
-    // The background backfill only re-reads file metadata on the next scan
-    // (parser version bump); it never touches the thumbnail cache.
+    // Schema v3 added generator-origin columns and their index. Schema v4 adds
+    // visible/spoiler flags on images, the hidden_folders rule table and
+    // hidden-aware browse indexes. Existing catalogs get the columns through
+    // ALTER TABLE before SCHEMA creates the new table/indexes; rows, FTS
+    // content, favorites and settings are preserved in place.
     let has_images_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='images')",
         [],
@@ -168,6 +182,8 @@ pub fn open_catalog(path: &Path) -> rusqlite::Result<Connection> {
             "generator_evidence",
             "TEXT NOT NULL DEFAULT ''",
         )?;
+        ensure_column(&conn, "images", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "images", "spoiled", "INTEGER NOT NULL DEFAULT 0")?;
     }
     conn.execute_batch(SCHEMA)?;
     if needs_fts_rebuild {
@@ -242,8 +258,8 @@ pub fn add_root(conn: &Connection, path: &str) -> rusqlite::Result<i64> {
 pub fn list_roots(conn: &Connection) -> rusqlite::Result<Vec<RootInfo>> {
     let mut stmt = conn.prepare(
         "SELECT r.id, r.path, r.online,
-                (SELECT COUNT(*) FROM images i WHERE i.root_id=r.id AND i.missing=0),
-                (SELECT COUNT(*) FROM images i WHERE i.root_id=r.id AND i.missing=0 AND i.metadata_state='ok')
+                (SELECT COUNT(*) FROM images i WHERE i.root_id=r.id AND i.missing=0 AND i.hidden=0),
+                (SELECT COUNT(*) FROM images i WHERE i.root_id=r.id AND i.missing=0 AND i.hidden=0 AND i.metadata_state='ok')
          FROM roots r WHERE r.enabled=1 ORDER BY r.id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -277,6 +293,7 @@ pub fn remove_root(conn: &Connection, id: i64) -> rusqlite::Result<Option<Remove
         params![id],
     )?;
     let removed_images = tx.execute("DELETE FROM images WHERE root_id=?1", params![id])? as u64;
+    tx.execute("DELETE FROM hidden_folders WHERE root_id=?1", params![id])?;
     tx.execute("DELETE FROM roots WHERE id=?1", params![id])?;
     tx.commit()?;
     Ok(Some(RemovedRoot {
@@ -303,17 +320,173 @@ pub fn set_root_online(conn: &Connection, id: i64, online: bool) -> rusqlite::Re
 }
 
 pub fn total_images(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row("SELECT COUNT(*) FROM images WHERE missing=0", [], |r| {
-        r.get(0)
-    })
+    conn.query_row(
+        "SELECT COUNT(*) FROM images WHERE missing=0 AND hidden=0",
+        [],
+        |r| r.get(0),
+    )
 }
 
 pub fn favorite_count(conn: &Connection) -> rusqlite::Result<i64> {
     conn.query_row(
-        "SELECT COUNT(*) FROM favorites f JOIN images i ON i.id=f.image_id WHERE i.missing=0",
+        "SELECT COUNT(*) FROM favorites f JOIN images i ON i.id=f.image_id
+         WHERE i.missing=0 AND i.hidden=0",
         [],
         |r| r.get(0),
     )
+}
+
+/// Normalize a root-relative folder path stored in hidden_folders/image.folder.
+/// Returns None for empty/root paths, traversal components, or invalid input;
+/// root-level hiding is intentionally not supported.
+pub fn normalize_relative_folder(input: &str) -> Option<String> {
+    let replaced = input.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in replaced.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn root_exists(conn: &Connection, root_id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1)",
+        params![root_id],
+        |r| r.get(0),
+    )
+}
+
+fn hidden_count_for_subtree(
+    conn: &Connection,
+    root_id: i64,
+    folder: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM images
+         WHERE root_id=?1 AND hidden=1
+           AND (folder=?2 OR substr(folder, 1, length(?2) + 1) = ?2 || '/')",
+        params![root_id, folder],
+        |r| r.get(0),
+    )
+}
+
+/// Hide a root-relative folder and all of its descendants. The explicit rule
+/// is stored in hidden_folders and every image row in the subtree gets
+/// hidden=1 in one transaction; no FTS rows, files metadata or caches change.
+pub fn hide_folder(
+    conn: &Connection,
+    root_id: i64,
+    rel_path: &str,
+) -> rusqlite::Result<FolderVisibilityChange> {
+    let folder = normalize_relative_folder(rel_path).ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName(
+            "folder path must be a non-empty relative path".into(),
+        )
+    })?;
+    let tx = conn.unchecked_transaction()?;
+    if !root_exists(&tx, root_id)? {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let before = hidden_count_for_subtree(&tx, root_id, &folder)?;
+    tx.execute(
+        "INSERT INTO hidden_folders(root_id, rel_path, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(root_id, rel_path) DO NOTHING",
+        params![root_id, &folder, now_ms()],
+    )?;
+    tx.execute(
+        "UPDATE images SET hidden=1
+         WHERE root_id=?1 AND hidden=0
+           AND (folder=?2 OR substr(folder, 1, length(?2) + 1) = ?2 || '/')",
+        params![root_id, &folder],
+    )?;
+    let after = hidden_count_for_subtree(&tx, root_id, &folder)?;
+    tx.commit()?;
+    Ok(FolderVisibilityChange {
+        root_id,
+        rel_path: folder,
+        hidden: true,
+        changed_images: (after - before).max(0) as u64,
+    })
+}
+
+/// Remove one explicit hidden-folder rule and recompute visibility for rows in
+/// that subtree from remaining rules. Ancestor rules keep rows hidden; an
+/// explicitly hidden child stays hidden when its parent is unhidden.
+pub fn unhide_folder(
+    conn: &Connection,
+    root_id: i64,
+    rel_path: &str,
+) -> rusqlite::Result<FolderVisibilityChange> {
+    let folder = normalize_relative_folder(rel_path).ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName(
+            "folder path must be a non-empty relative path".into(),
+        )
+    })?;
+    let tx = conn.unchecked_transaction()?;
+    if !root_exists(&tx, root_id)? {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let before = hidden_count_for_subtree(&tx, root_id, &folder)?;
+    tx.execute(
+        "DELETE FROM hidden_folders WHERE root_id=?1 AND rel_path=?2",
+        params![root_id, &folder],
+    )?;
+    tx.execute(
+        "UPDATE images SET hidden = CASE WHEN EXISTS (
+                SELECT 1 FROM hidden_folders hf
+                WHERE hf.root_id = images.root_id
+                  AND (hf.rel_path = images.folder
+                       OR substr(images.folder, 1, length(hf.rel_path) + 1) = hf.rel_path || '/')
+            ) THEN 1 ELSE 0 END
+         WHERE root_id=?1 AND hidden=1
+           AND (folder=?2 OR substr(folder, 1, length(?2) + 1) = ?2 || '/')",
+        params![root_id, &folder],
+    )?;
+    let after = hidden_count_for_subtree(&tx, root_id, &folder)?;
+    tx.commit()?;
+    Ok(FolderVisibilityChange {
+        root_id,
+        rel_path: folder,
+        hidden: false,
+        changed_images: (before - after).max(0) as u64,
+    })
+}
+
+pub fn list_hidden_folders(conn: &Connection, root_id: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT rel_path FROM hidden_folders WHERE root_id=?1 ORDER BY rel_path")?;
+    let rows = stmt.query_map(params![root_id], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Persist a per-image spoiler flag. Returns false when the image is not in
+/// the catalog. Rescans preserve this user flag; root removal deletes it with
+/// the image row.
+pub fn set_spoiler(conn: &Connection, image_id: i64, spoiled: bool) -> rusqlite::Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM images WHERE id=?1",
+            params![image_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE images SET spoiled=?1 WHERE id=?2",
+        params![if spoiled { 1 } else { 0 }, image_id],
+    )?;
+    Ok(true)
 }
 
 pub fn set_favorite(conn: &Connection, image_id: i64, favorite: bool) -> rusqlite::Result<bool> {

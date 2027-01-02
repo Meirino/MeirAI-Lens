@@ -7,6 +7,7 @@ export interface ImageCard {
   width: number | null;
   height: number | null;
   favorite: boolean;
+  spoiled: boolean;
   source: string | null;
   sizeBytes: number;
   mtimeMs: number;
@@ -49,6 +50,7 @@ export interface ImageDetail {
   width: number | null;
   height: number | null;
   favorite: boolean;
+  spoiled: boolean;
   missing: boolean;
   metadataState: "ok" | "none" | "error" | string;
   source: string | null;

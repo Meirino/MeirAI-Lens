@@ -10,6 +10,8 @@
 //!   meirai-lens-bench prune-cache --db <catalog.sqlite> --cache <dir> [--budget-mb 2048]
 //!   meirai-lens-bench search-bench --db <catalog.sqlite> [--label <name>]
 //!   meirai-lens-bench remove-root --db <catalog.sqlite> [--root-id N]
+//!   meirai-lens-bench migrate-catalog --db <catalog.sqlite>
+//!   meirai-lens-bench hide-folder --db <catalog.sqlite> --folder <rel> [--root-id N] [--unhide]
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -18,7 +20,8 @@
 //! or `--data-dir`. No synthetic catalogs or generated images are used.
 
 use meirai_lens_engine::db::{
-    add_root, image_ids_for_root, list_roots, now_ms, open_catalog, open_reader, remove_root,
+    add_root, hide_folder, image_ids_for_root, list_hidden_folders, list_roots, now_ms,
+    open_catalog, open_reader, remove_root, unhide_folder, SCHEMA_VERSION,
 };
 use meirai_lens_engine::index::{
     enqueue_background_thumbs, scan_root_with_options, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
@@ -881,6 +884,97 @@ fn main() {
         if let Some(label) = opt(&opts, "label") {
             println!("label: {label}");
         }
+        if opt(&opts, "plans").is_some() {
+            if let Some(plans) = report.get("explain").and_then(|v| v.as_object()) {
+                for key in ["browse_newest", "text_broad", "filter_only"] {
+                    if let Some(nodes) = plans.get(key).and_then(|v| v.as_array()) {
+                        let joined = nodes
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        println!("plan {key}: {joined}");
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if cmd == "migrate-catalog" {
+        let db = opt(&opts, "db").expect("--db is required for migrate-catalog");
+        let bytes_before = db_file_size(Path::new(&db));
+        let started = Instant::now();
+        let conn = open_catalog(Path::new(&db)).expect("open/migrate catalog");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("user_version");
+        let images: i64 = conn
+            .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
+            .unwrap_or(0);
+        let hidden_rules: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hidden_folders", [], |r| r.get(0))
+            .unwrap_or(0);
+        let flags: (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(hidden),0), COALESCE(SUM(spoiled),0) FROM images",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        println!(
+            "migrate-catalog: db={db} schema={} target_schema={} images={} hidden_rules={} hidden_images={} spoiled_images={} catalog_mb_before={:.1} catalog_mb_after={:.1} elapsed_ms={:.2}",
+            version,
+            SCHEMA_VERSION,
+            images,
+            hidden_rules,
+            flags.0,
+            flags.1,
+            bytes_before as f64 / (1024.0 * 1024.0),
+            db_file_size(Path::new(&db)) as f64 / (1024.0 * 1024.0),
+            elapsed_ms
+        );
+        return;
+    }
+    if cmd == "hide-folder" {
+        let db = opt(&opts, "db").expect("--db is required for hide-folder");
+        let folder = opt(&opts, "folder").expect("--folder is required for hide-folder");
+        let unhide = opt(&opts, "unhide").is_some();
+        let conn = open_catalog(Path::new(&db)).expect("open catalog");
+        let root_id: i64 = match opt(&opts, "root-id").and_then(|s| s.parse().ok()) {
+            Some(id) => id,
+            None => list_roots(&conn)
+                .expect("list roots")
+                .first()
+                .map(|r| r.id)
+                .expect("no roots in catalog"),
+        };
+        let started = Instant::now();
+        let change = if unhide {
+            unhide_folder(&conn, root_id, &folder).expect("unhide folder")
+        } else {
+            hide_folder(&conn, root_id, &folder).expect("hide folder")
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let hidden_total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE root_id=?1 AND hidden=1",
+                [root_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let visible_total: i64 = meirai_lens_engine::db::total_images(&conn).unwrap_or(0);
+        let rules = list_hidden_folders(&conn, root_id).unwrap_or_default();
+        println!(
+            "hide-folder: db={db} root_id={root_id} folder={} hidden={} changed_images={} rules={} hidden_in_root={} visible_total={} elapsed_ms={:.2}",
+            change.rel_path,
+            change.hidden,
+            change.changed_images,
+            rules.join(","),
+            hidden_total,
+            visible_total,
+            elapsed_ms
+        );
         return;
     }
     if cmd == "remove-root" {

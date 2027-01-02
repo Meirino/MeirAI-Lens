@@ -122,7 +122,7 @@ fn schema_v1_catalog_migrates_to_fts_prefix_index_without_losing_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let generator_cols: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('images')

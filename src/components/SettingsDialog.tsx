@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   FolderOpen,
   FolderPlus,
   Info,
@@ -14,6 +15,7 @@ import type { AppSettings, LibraryStatus, RootInfo } from "../types";
 import { basename } from "../lib/format";
 import {
   CARD_DENSITY_OPTIONS,
+  THEME_FAMILIES,
   THEME_LABELS,
 } from "../lib/preferences";
 import { BrandMark } from "./BrandMark";
@@ -214,8 +216,8 @@ export function SettingsDialog({
                     <div className="settings-row-copy">
                       <div className="settings-row-title">Theme</div>
                       <div className="settings-row-desc">
-                        Active palette for the interface. The full theme gallery is coming
-                        in the next update.
+                        Choose one of 14 explicit palettes. Changes apply immediately and
+                        are saved automatically.
                       </div>
                     </div>
                     <div className="theme-current" title="Current theme">
@@ -226,6 +228,71 @@ export function SettingsDialog({
 
                   <div className="settings-divider" />
 
+                  <div className="theme-picker" role="group" aria-label="Theme">
+                    {THEME_FAMILIES.map((family) => (
+                      <div className="theme-family" key={family.id}>
+                        <div className="theme-family-name">{family.name}</div>
+                        <div className="theme-options">
+                          {family.options.map((option) => {
+                            const active = preferences.theme === option.id;
+                            return (
+                              <button
+                                key={option.id}
+                                type="button"
+                                className={`theme-option${active ? " is-active" : ""}`}
+                                aria-label={`${option.label} theme`}
+                                aria-pressed={active}
+                                title={option.label}
+                                onClick={() => onChange({ theme: option.id })}
+                              >
+                                <span
+                                  className="theme-option-preview"
+                                  aria-hidden="true"
+                                  style={{
+                                    background: option.preview.canvas,
+                                    borderColor: option.preview.surface,
+                                  }}
+                                >
+                                  <span
+                                    className="theme-option-surface"
+                                    style={{ background: option.preview.surface }}
+                                  />
+                                  <span
+                                    className="theme-option-text"
+                                    style={{ background: option.preview.text }}
+                                  />
+                                  <span
+                                    className="theme-option-accent"
+                                    style={{ background: option.preview.interactive }}
+                                  />
+                                  <span
+                                    className="theme-option-accent is-secondary"
+                                    style={{ background: option.preview.accent }}
+                                  />
+                                </span>
+                                <span className="theme-option-copy">
+                                  <span className="theme-option-name">{option.label}</span>
+                                  <span className="theme-option-mode">
+                                    {option.mode === "light" ? "Light" : "Dark"}
+                                  </span>
+                                </span>
+                                {active && (
+                                  <Check
+                                    className="theme-option-check"
+                                    size={14}
+                                    strokeWidth={2.2}
+                                  />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-card">
                   <div className="settings-row">
                     <div className="settings-row-copy">
                       <div className="settings-row-title">Card density</div>
