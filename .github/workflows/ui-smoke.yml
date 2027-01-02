@@ -1,9 +1,9 @@
 name: UI smoke (nightly)
 
 on:
+  # Manual-only: local UI smoke (46 checks) is the supported path; the hosted
+  # Windows runner did not expose WebView2 CDP on scheduled runs.
   workflow_dispatch:
-  schedule:
-    - cron: "0 4 * * *"
 
 permissions:
   contents: read
