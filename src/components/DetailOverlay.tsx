@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  EyeOff,
   FolderOpen,
   Heart,
   ImageOff,
@@ -34,6 +35,8 @@ interface Props {
   onClose: () => void;
   onFilter: (token: string) => void;
   onToggleFavorite: (card: ImageCard) => void;
+  revealed: boolean;
+  onRevealSpoiler: (id: number) => void;
   onReveal: (id: number) => void;
   onOpenExternal: (id: number) => void;
   onQuickLook: (id: number) => void;
@@ -233,11 +236,14 @@ export function DetailOverlay({
   onClose,
   onFilter,
   onToggleFavorite,
+  revealed,
+  onRevealSpoiler,
   onReveal,
   onOpenExternal,
   onQuickLook,
   notify,
 }: Props) {
+  const blurred = card.spoiled && !revealed;
   const [detail, setDetail] = useState<ImageDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(() => peekPreviewUrl(card.id));
@@ -355,7 +361,7 @@ export function DetailOverlay({
         <section className="detail-stage" aria-label="Image preview">
           {previewUrl && !previewError ? (
             <img
-              className="detail-preview"
+              className={`detail-preview${blurred ? " is-spoiled" : ""}`}
               src={previewUrl}
               alt={detail?.prompt ?? card.filename}
               draggable={false}
@@ -372,6 +378,18 @@ export function DetailOverlay({
               <LoaderCircle className="spin" size={28} strokeWidth={1.5} />
               <div>Preparing preview</div>
             </div>
+          )}
+          {blurred && (
+            <button
+              type="button"
+              className="spoiler-reveal-btn"
+              aria-label={`Reveal spoiler for ${card.filename}`}
+              title="Reveal spoiler temporarily"
+              onClick={() => onRevealSpoiler(card.id)}
+            >
+              <EyeOff size={18} strokeWidth={1.8} />
+              <span>Reveal spoiler</span>
+            </button>
           )}
           <button
             type="button"

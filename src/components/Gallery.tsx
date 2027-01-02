@@ -44,6 +44,9 @@ interface Props extends CardActions {
   onClearFilters: () => void;
   /** Reports the current viewport image IDs for cache-budget protection. */
   onVisibleChange?: (ids: number[]) => void;
+  /** Spoiled images temporarily revealed for this session. */
+  revealedSpoilerIds: ReadonlySet<number>;
+  onRevealSpoiler: (id: number) => void;
 }
 
 export function Gallery({
@@ -63,6 +66,8 @@ export function Gallery({
   onLoadMore,
   onClearFilters,
   onVisibleChange,
+  revealedSpoilerIds,
+  onRevealSpoiler,
   ...actions
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -366,7 +371,9 @@ export function Gallery({
               actionHeight={ACTION_HEIGHT}
               tabStop={tabStopId === p.item.id}
               active={activeId === p.item.id}
+              revealed={revealedSpoilerIds.has(p.item.id)}
               onFocusCard={setActiveId}
+              onRevealSpoiler={onRevealSpoiler}
               onOpenDetail={(id) => {
                 setActiveId(id);
                 actions.onOpenDetail(id);
@@ -378,6 +385,10 @@ export function Gallery({
               onToggleFavorite={(card) => {
                 setActiveId(card.id);
                 actions.onToggleFavorite(card);
+              }}
+              onToggleSpoiler={(card) => {
+                setActiveId(card.id);
+                actions.onToggleSpoiler(card);
               }}
               onReveal={actions.onReveal}
               onOpenExternal={actions.onOpenExternal}

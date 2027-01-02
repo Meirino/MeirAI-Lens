@@ -1802,6 +1802,13 @@ a:focus-visible,
   color: var(--accent);
 }
 
+.icon-btn.is-spoiled,
+.icon-btn.is-spoiled:hover,
+.card-actions .icon-btn.is-spoiled,
+.card-actions .icon-btn.is-spoiled:hover {
+  color: var(--interactive);
+}
+
 .card-image {
   display: block;
   width: 100%;
@@ -1826,6 +1833,44 @@ a:focus-visible,
 
 .card-image:hover img {
   filter: brightness(1.07);
+}
+
+.card-image img {
+  transition: filter 160ms ease, transform 160ms ease;
+}
+
+.card-image.is-spoiled img,
+.card-image.is-spoiled:hover img {
+  filter: blur(18px) saturate(0.65) brightness(0.78);
+  transform: scale(1.08);
+}
+
+.card-spoiler-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  background: var(--quicklook-scrim);
+  color: white;
+  pointer-events: none;
+  text-align: center;
+  padding: 8px;
+}
+
+.card-spoiler-title {
+  margin-top: 2px;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.card-spoiler-hint {
+  font-size: 10.5px;
+  opacity: 0.82;
 }
 
 .card-skeleton {
@@ -2063,6 +2108,35 @@ a:focus-visible,
   object-fit: contain;
   border-radius: 3px;
   -webkit-user-drag: none;
+  transition: filter 180ms ease, transform 180ms ease;
+}
+
+.detail-preview.is-spoiled {
+  filter: blur(34px) saturate(0.65) brightness(0.72);
+  transform: scale(1.06);
+}
+
+.spoiler-reveal-btn {
+  position: absolute;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 15px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--quicklook-scrim);
+  color: white;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+
+.spoiler-reveal-btn:hover {
+  background: var(--stage-nav-hover);
+  color: var(--text);
 }
 
 .stage-placeholder {
@@ -2413,6 +2487,7 @@ button.meta-value.is-link.is-clamped {
 }
 
 .quick-image-btn {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -2434,6 +2509,35 @@ button.meta-value.is-link.is-clamped {
   object-fit: contain;
   border-radius: 3px;
   -webkit-user-drag: none;
+  transition: filter 180ms ease, transform 180ms ease;
+}
+
+.quick-image-btn.is-spoiled img {
+  filter: blur(38px) saturate(0.65) brightness(0.72);
+  transform: scale(1.05);
+}
+
+.quick-image-btn.is-spoiled {
+  cursor: pointer;
+}
+
+.spoiler-reveal-overlay {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--quicklook-scrim);
+  color: white;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
 }
 
 .quick-footer {
@@ -3112,6 +3216,218 @@ button.meta-value.is-link.is-clamped {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.folder-tree-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.folder-tree-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.folder-tree-search {
+  flex: 1 1 180px;
+  min-width: 140px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.folder-tree-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.folder-tree-summary {
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.folder-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.folder-tree-root {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.folder-tree-root-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+.folder-tree-root-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.folder-tree-root-counts {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.folder-tree-children {
+  padding: 2px 0 4px;
+  border-top: 1px solid var(--border);
+}
+
+.folder-expand {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.folder-expand:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.folder-expand-spacer {
+  width: 22px;
+  flex: 0 0 22px;
+}
+
+.folder-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  padding-right: 8px;
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.folder-node:hover {
+  background: var(--canvas-deep);
+}
+
+.folder-node.is-hidden .folder-node-name,
+.folder-node.is-hidden .folder-node-icon {
+  color: var(--faint);
+}
+
+.folder-node-icon {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.folder-node-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-node-counts {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.folder-node-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--faint);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.folder-eye {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.folder-eye:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.folder-eye.is-active {
+  color: var(--danger);
+}
+
+.folder-eye:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.folder-tree-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.folder-tree-state.is-error {
+  color: var(--danger-strong);
+}
+
+.folder-tree-state.is-compact {
+  padding: 8px 12px;
+  font-size: 11.5px;
+}
+
+.folder-tree-actions {
+  padding: 0 4px 4px;
 }
 
 .about-card {

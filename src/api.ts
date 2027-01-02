@@ -2,10 +2,12 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  FolderVisibilityChange,
   ImageDetail,
   LibraryStatus,
   RawMetadataResponse,
   RemovedRoot,
+  RootFolderTree,
   RootInfo,
   SavedFilter,
   SearchRequest,
@@ -35,6 +37,12 @@ export const api = {
   saveFilter: (name: string, query: string, sort: SortKey) =>
     invoke<number>("save_filter_cmd", { name, query, sort }),
   deleteFilter: (id: number) => invoke<void>("delete_filter_cmd", { id }),
+  listFolderTree: () => invoke<RootFolderTree[]>("list_folder_tree_cmd"),
+  hideFolder: (rootId: number, relPath: string) =>
+    invoke<FolderVisibilityChange>("hide_folder_cmd", { rootId, relPath }),
+  unhideFolder: (rootId: number, relPath: string) =>
+    invoke<FolderVisibilityChange>("unhide_folder_cmd", { rootId, relPath }),
+  unhideAllFolders: () => invoke<number>("unhide_all_folders_cmd"),
   getSettings: () => invoke<AppSettings>("get_settings_cmd"),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings_cmd", { settings }),

@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  EyeOff,
   FolderOpen,
   Heart,
   ImageOff,
@@ -25,6 +26,8 @@ interface Props {
   onClose: () => void;
   onOpenDetail: (id: number) => void;
   onToggleFavorite: (card: ImageCard) => void;
+  revealed: boolean;
+  onRevealSpoiler: (id: number) => void;
   onReveal: (id: number) => void;
   onOpenExternal: (id: number) => void;
 }
@@ -42,9 +45,12 @@ export function QuickLook({
   onClose,
   onOpenDetail,
   onToggleFavorite,
+  revealed,
+  onRevealSpoiler,
   onReveal,
   onOpenExternal,
 }: Props) {
+  const blurred = card.spoiled && !revealed;
   const [url, setUrl] = useState<string | null>(() => peekPreviewUrl(card.id));
   const [failed, setFailed] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -136,9 +142,16 @@ export function QuickLook({
       <div className="quick-stage">
         <button
           type="button"
-          className="quick-image-btn"
-          onClick={() => onOpenDetail(card.id)}
-          title="Open details (Enter)"
+          className={`quick-image-btn${blurred ? " is-spoiled" : ""}`}
+          onClick={() => {
+            if (blurred) {
+              onRevealSpoiler(card.id);
+              return;
+            }
+            onOpenDetail(card.id);
+          }}
+          title={blurred ? "Reveal spoiler" : "Open details (Enter)"}
+          aria-label={blurred ? `Reveal spoiler for ${card.filename}` : undefined}
         >
           {url && !failed ? (
             <img
@@ -158,6 +171,12 @@ export function QuickLook({
               <LoaderCircle className="spin" size={28} strokeWidth={1.5} />
               <div>Preparing preview</div>
             </div>
+          )}
+          {blurred && (
+            <span className="spoiler-reveal-overlay" aria-hidden="true">
+              <EyeOff size={22} strokeWidth={1.8} />
+              <span>Reveal spoiler</span>
+            </span>
           )}
         </button>
         <button

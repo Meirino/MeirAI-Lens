@@ -1,9 +1,10 @@
 //! Schema v4 hidden-folder rules, visibility filtering and spoiler persistence.
 
 use meirai_lens_engine::db::{
-    add_root, favorite_count, hide_folder, list_hidden_folders, list_roots, list_saved_filters,
-    load_settings, normalize_relative_folder, open_catalog, remove_root, save_filter, set_favorite,
-    set_spoiler, store_setting, total_images, unhide_folder, SCHEMA_VERSION,
+    add_root, favorite_count, hide_folder, image_ids_for_folder, list_folder_tree,
+    list_hidden_folders, list_roots, list_saved_filters, load_settings, normalize_relative_folder,
+    open_catalog, remove_root, save_filter, set_favorite, set_spoiler, store_setting, total_images,
+    unhide_all_folders, unhide_folder, SCHEMA_VERSION,
 };
 use meirai_lens_engine::index::{
     enqueue_background_thumbs, get_card, get_image_detail, image_source, scan_root,
@@ -263,6 +264,7 @@ fn v3_catalog_migrates_to_v4_preserving_user_data_and_defaults() {
             "DROP INDEX IF EXISTS idx_images_browse_new_visible;
              DROP INDEX IF EXISTS idx_images_browse_old_visible;
              DROP INDEX IF EXISTS idx_images_root_folder;
+             DROP INDEX IF EXISTS idx_images_root_folder_visibility;
              DROP TABLE IF EXISTS hidden_folders;
              ALTER TABLE images DROP COLUMN hidden;
              ALTER TABLE images DROP COLUMN spoiled;
@@ -319,4 +321,84 @@ fn v3_catalog_migrates_to_v4_preserving_user_data_and_defaults() {
     assert_eq!(search_total(&conn, "red fox"), 1);
     conn.execute_batch("INSERT INTO images_fts(images_fts) VALUES('integrity-check');")
         .unwrap();
+}
+
+#[test]
+fn folder_tree_reports_ancestors_hidden_counts_and_unhide_all_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("images");
+    fs::create_dir_all(&root).unwrap();
+    tiny_png(&root.join("top.png"), "top visible");
+    tiny_png(
+        &root.join("ComfyUI").join("Persona").join("a.png"),
+        "deep persona a",
+    );
+    tiny_png(
+        &root.join("ComfyUI").join("Persona").join("b.png"),
+        "deep persona b",
+    );
+    tiny_png(
+        &root.join("ComfyUI").join("Other").join("c.png"),
+        "deep other c",
+    );
+    tiny_png(&root.join("keep").join("d.png"), "keep d");
+    let db = dir.path().join("catalog.sqlite");
+    let mut conn = open_catalog(&db).unwrap();
+    let root_id = add_root(&conn, &root.to_string_lossy()).unwrap();
+    scan_root(&mut conn, root_id, &root.to_string_lossy(), |_| {}).unwrap();
+
+    let ids = image_ids_for_folder(&conn, root_id, "ComfyUI/Persona", true).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        image_ids_for_folder(&conn, root_id, "ComfyUI", false)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    hide_folder(&conn, root_id, "ComfyUI/Persona").unwrap();
+    let trees = list_folder_tree(&conn).unwrap();
+    assert_eq!(trees.len(), 1);
+    let tree = &trees[0];
+    assert_eq!((tree.visible_images, tree.hidden_images), (3, 2));
+    assert_eq!(tree.hidden_rules, vec!["ComfyUI/Persona"]);
+    let find = |path: &str| tree.folders.iter().find(|f| f.rel_path == path).unwrap();
+    // "ComfyUI" is synthesized as an ancestor even though it has no direct images.
+    let comfy = find("ComfyUI");
+    assert_eq!((comfy.visible_images, comfy.hidden_images), (0, 0));
+    assert!(!comfy.direct_hidden && !comfy.inherited_hidden && !comfy.effective_hidden);
+    let persona = find("ComfyUI/Persona");
+    assert_eq!((persona.visible_images, persona.hidden_images), (0, 2));
+    assert!(persona.direct_hidden && persona.effective_hidden && !persona.inherited_hidden);
+    let other = find("ComfyUI/Other");
+    assert_eq!((other.visible_images, other.hidden_images), (1, 0));
+    assert!(!other.effective_hidden);
+    let keep = find("keep");
+    assert_eq!((keep.visible_images, keep.hidden_images), (1, 0));
+    assert!(!keep.effective_hidden);
+
+    // Nested rule reporting: child marked inherited, parent rule still direct.
+    hide_folder(&conn, root_id, "ComfyUI").unwrap();
+    let trees = list_folder_tree(&conn).unwrap();
+    let tree = &trees[0];
+    assert_eq!((tree.visible_images, tree.hidden_images), (2, 3));
+    let persona = tree
+        .folders
+        .iter()
+        .find(|f| f.rel_path == "ComfyUI/Persona")
+        .unwrap();
+    assert!(persona.direct_hidden && persona.inherited_hidden && persona.effective_hidden);
+    let other = tree
+        .folders
+        .iter()
+        .find(|f| f.rel_path == "ComfyUI/Other")
+        .unwrap();
+    assert!(!other.direct_hidden && other.inherited_hidden && other.effective_hidden);
+
+    let restored = unhide_all_folders(&conn).unwrap();
+    assert_eq!(restored, 3);
+    let tree = list_folder_tree(&conn).unwrap().remove(0);
+    assert_eq!((tree.visible_images, tree.hidden_images), (5, 0));
+    assert!(tree.hidden_rules.is_empty());
+    assert!(tree.folders.iter().all(|f| !f.effective_hidden));
 }

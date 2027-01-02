@@ -12,6 +12,7 @@
 //!   meirai-lens-bench remove-root --db <catalog.sqlite> [--root-id N]
 //!   meirai-lens-bench migrate-catalog --db <catalog.sqlite>
 //!   meirai-lens-bench hide-folder --db <catalog.sqlite> --folder <rel> [--root-id N] [--unhide]
+//!   meirai-lens-bench folder-tree --db <catalog.sqlite>
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -20,8 +21,8 @@
 //! or `--data-dir`. No synthetic catalogs or generated images are used.
 
 use meirai_lens_engine::db::{
-    add_root, hide_folder, image_ids_for_root, list_hidden_folders, list_roots, now_ms,
-    open_catalog, open_reader, remove_root, unhide_folder, SCHEMA_VERSION,
+    add_root, hide_folder, image_ids_for_root, list_folder_tree, list_hidden_folders, list_roots,
+    now_ms, open_catalog, open_reader, remove_root, unhide_folder, SCHEMA_VERSION,
 };
 use meirai_lens_engine::index::{
     enqueue_background_thumbs, scan_root_with_options, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
@@ -932,6 +933,27 @@ fn main() {
             flags.1,
             bytes_before as f64 / (1024.0 * 1024.0),
             db_file_size(Path::new(&db)) as f64 / (1024.0 * 1024.0),
+            elapsed_ms
+        );
+        return;
+    }
+    if cmd == "folder-tree" {
+        let db = opt(&opts, "db").expect("--db is required for folder-tree");
+        let conn = open_reader(Path::new(&db)).expect("open reader");
+        let started = Instant::now();
+        let tree = list_folder_tree(&conn).expect("list folder tree");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let folders: usize = tree.iter().map(|r| r.folders.len()).sum();
+        let rules: usize = tree.iter().map(|r| r.hidden_rules.len()).sum();
+        let visible: i64 = tree.iter().map(|r| r.visible_images).sum();
+        let hidden: i64 = tree.iter().map(|r| r.hidden_images).sum();
+        println!(
+            "folder-tree: db={db} roots={} folders={} hidden_rules={} visible_images={} hidden_images={} elapsed_ms={:.2}",
+            tree.len(),
+            folders,
+            rules,
+            visible,
+            hidden,
             elapsed_ms
         );
         return;

@@ -155,6 +155,38 @@ pub struct FolderVisibilityChange {
     pub changed_images: u64,
 }
 
+/// One root-relative subfolder in the Settings -> Folders visibility tree.
+/// Counts are direct images in this folder; the UI rolls up descendants.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderTreeEntry {
+    pub rel_path: String,
+    pub name: String,
+    pub visible_images: i64,
+    pub hidden_images: i64,
+    /// An explicit hidden_folders rule exists on this exact path.
+    pub direct_hidden: bool,
+    /// An ancestor folder has a hidden rule (this path itself may also).
+    pub inherited_hidden: bool,
+    /// direct_hidden || inherited_hidden.
+    pub effective_hidden: bool,
+}
+
+/// Folder visibility data for one root, fetched only when Settings opens.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RootFolderTree {
+    pub root_id: i64,
+    pub root_path: String,
+    pub online: bool,
+    pub visible_images: i64,
+    pub hidden_images: i64,
+    pub folders: Vec<FolderTreeEntry>,
+    /// All explicit hidden_folders rules for this root (including empty/stale
+    /// paths so the user can remove them from Settings).
+    pub hidden_rules: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStatus {

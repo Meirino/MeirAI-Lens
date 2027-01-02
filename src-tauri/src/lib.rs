@@ -5,9 +5,10 @@
 //! portable `meirai-lens-engine` crate.
 
 use meirai_lens_engine::db::{
-    self, add_root as db_add_root, favorite_count, image_ids_for_root, list_roots,
-    list_saved_filters, load_settings, open_catalog, open_reader, remove_root, save_filter,
-    set_favorite, set_root_online, set_spoiler, store_settings, total_images,
+    self, add_root as db_add_root, favorite_count, hide_folder, image_ids_for_folder,
+    image_ids_for_root, list_folder_tree, list_roots, list_saved_filters, load_settings,
+    open_catalog, open_reader, remove_root, save_filter, set_favorite, set_root_online,
+    set_spoiler, store_settings, total_images, unhide_all_folders, unhide_folder,
 };
 use meirai_lens_engine::index::{
     backfill_stale_metadata, enqueue_background_thumbs, get_image_detail, image_source,
@@ -15,8 +16,9 @@ use meirai_lens_engine::index::{
     BackfillOptions, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
 };
 use meirai_lens_engine::model::{
-    AppSettings, ImageDetail, LibraryStatus, RawMetadataResponse, RemovedRoot, RootInfo,
-    SavedFilter, ScanStatus, SearchRequest, SearchResponse, SortKey, PREVIEW_SPEC, THUMB_SPEC,
+    AppSettings, FolderVisibilityChange, ImageDetail, LibraryStatus, RawMetadataResponse,
+    RemovedRoot, RootFolderTree, RootInfo, SavedFilter, ScanStatus, SearchRequest, SearchResponse,
+    SortKey, PREVIEW_SPEC, THUMB_SPEC,
 };
 use meirai_lens_engine::search::{search_images as engine_search_images, SearchError};
 use meirai_lens_engine::thumbs::{cache_abs_path, CachePruneReport, ThumbService};
@@ -937,6 +939,63 @@ async fn save_filter_cmd(
 }
 
 #[tauri::command]
+fn list_folder_tree_cmd(state: State<'_, AppState>) -> Result<Vec<RootFolderTree>, String> {
+    let conn = open_reader(&state.db_path).map_err(|e| e.to_string())?;
+    list_folder_tree(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn hide_folder_cmd(
+    state: State<'_, AppState>,
+    root_id: i64,
+    rel_path: String,
+) -> Result<FolderVisibilityChange, String> {
+    let db_path = state.db_path.clone();
+    let change =
+        tauri::async_runtime::spawn_blocking(move || -> Result<FolderVisibilityChange, String> {
+            let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
+            hide_folder(&conn, root_id, &rel_path).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    // Cancel queued/backoff jobs for newly hidden images, but keep cached
+    // thumbnail/preview files so unhide is instant.
+    if let Ok(conn) = open_reader(&state.db_path) {
+        if let Ok(ids) = image_ids_for_folder(&conn, root_id, &change.rel_path, true) {
+            let ids: HashSet<i64> = ids.into_iter().collect();
+            state.thumbs.drop_images(&ids);
+        }
+    }
+    Ok(change)
+}
+
+#[tauri::command]
+async fn unhide_folder_cmd(
+    state: State<'_, AppState>,
+    root_id: i64,
+    rel_path: String,
+) -> Result<FolderVisibilityChange, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<FolderVisibilityChange, String> {
+        let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
+        unhide_folder(&conn, root_id, &rel_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn unhide_all_folders_cmd(state: State<'_, AppState>) -> Result<u64, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
+        unhide_all_folders(&conn).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn set_spoiler_cmd(
     state: State<'_, AppState>,
     id: i64,
@@ -1281,6 +1340,10 @@ pub fn run() {
             open_image,
             reveal_image,
             list_filters,
+            list_folder_tree_cmd,
+            hide_folder_cmd,
+            unhide_folder_cmd,
+            unhide_all_folders_cmd,
             save_filter_cmd,
             delete_filter_cmd,
             get_settings_cmd,

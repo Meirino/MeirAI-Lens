@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import appPackage from "../../package.json";
-import type { AppSettings, LibraryStatus, RootInfo } from "../types";
+import type { AppSettings, LibraryStatus, RootFolderTree, RootInfo } from "../types";
 import { basename } from "../lib/format";
 import {
   CARD_DENSITY_OPTIONS,
@@ -19,6 +19,7 @@ import {
   THEME_LABELS,
 } from "../lib/preferences";
 import { BrandMark } from "./BrandMark";
+import { FolderVisibilityTree } from "./FolderVisibilityTree";
 
 type SettingsSection = "appearance" | "folders" | "about";
 
@@ -29,11 +30,18 @@ interface Props {
   removing: boolean;
   /** True while the removal confirmation dialog is stacked above Settings. */
   suspended: boolean;
+  folderTree: RootFolderTree[] | null;
+  folderTreeLoading: boolean;
+  folderTreeError: string | null;
+  folderBusyKey: string | null;
   onChange: (patch: Partial<AppSettings>) => void;
   onClose: () => void;
   onAddFolder: () => void;
   onRemoveFolder: (root: RootInfo) => void;
   onRescan: () => void;
+  onToggleFolderHidden: (rootId: number, relPath: string, hide: boolean) => void;
+  onShowAllFolders: () => void;
+  onRefreshFolderTree: () => void;
 }
 
 const APP_VERSION = appPackage.version;
@@ -54,11 +62,18 @@ export function SettingsDialog({
   adding,
   removing,
   suspended,
+  folderTree,
+  folderTreeLoading,
+  folderTreeError,
+  folderBusyKey,
   onChange,
   onClose,
   onAddFolder,
   onRemoveFolder,
   onRescan,
+  onToggleFolderHidden,
+  onShowAllFolders,
+  onRefreshFolderTree,
 }: Props) {
   const [section, setSection] = useState<SettingsSection>("appearance");
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -423,13 +438,15 @@ export function SettingsDialog({
                   )}
                 </div>
 
-                <div className="settings-card settings-placeholder">
-                  <div className="settings-row-title">Subfolder visibility</div>
-                  <p>
-                    Hide specific subfolders from the gallery without removing them.
-                    Subfolder controls are coming in the upcoming folder-management update.
-                  </p>
-                </div>
+                <FolderVisibilityTree
+                  tree={folderTree}
+                  loading={folderTreeLoading}
+                  error={folderTreeError}
+                  busyKey={folderBusyKey}
+                  onToggleHidden={onToggleFolderHidden}
+                  onShowAll={onShowAllFolders}
+                  onRefresh={onRefreshFolderTree}
+                />
               </>
             )}
 

@@ -4,9 +4,11 @@
 //! indexer owns the single writer. WAL keeps browsing responsive during scans.
 
 use crate::model::{
-    AppSettings, FolderVisibilityChange, RemovedRoot, RootInfo, SavedFilter, SortKey,
+    AppSettings, FolderTreeEntry, FolderVisibilityChange, RemovedRoot, RootFolderTree, RootInfo,
+    SavedFilter, SortKey,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: i64 = 4;
@@ -68,6 +70,7 @@ CREATE INDEX IF NOT EXISTS idx_images_browse_new_visible ON images(missing, hidd
 CREATE INDEX IF NOT EXISTS idx_images_browse_old_visible ON images(missing, hidden, mtime_ns ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_images_root ON images(root_id);
 CREATE INDEX IF NOT EXISTS idx_images_root_folder ON images(root_id, folder);
+CREATE INDEX IF NOT EXISTS idx_images_root_folder_visibility ON images(root_id, missing, folder, hidden);
 CREATE INDEX IF NOT EXISTS idx_images_steps ON images(steps) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_seed ON images(seed_num) WHERE missing = 0;
 CREATE INDEX IF NOT EXISTS idx_images_width ON images(width) WHERE missing = 0;
@@ -466,6 +469,149 @@ pub fn list_hidden_folders(conn: &Connection, root_id: i64) -> rusqlite::Result<
         conn.prepare("SELECT rel_path FROM hidden_folders WHERE root_id=?1 ORDER BY rel_path")?;
     let rows = stmt.query_map(params![root_id], |r| r.get(0))?;
     rows.collect()
+}
+
+/// All image IDs in a root-relative folder (optionally including descendants).
+/// Used by the Tauri hide command to cancel queued thumbnail jobs for newly
+/// hidden images while keeping cached thumbnail files for instant unhide.
+pub fn image_ids_for_folder(
+    conn: &Connection,
+    root_id: i64,
+    rel_folder: &str,
+    include_descendants: bool,
+) -> rusqlite::Result<Vec<i64>> {
+    let Some(folder) = normalize_relative_folder(rel_folder) else {
+        return Ok(Vec::new());
+    };
+    let sql = if include_descendants {
+        "SELECT id FROM images
+         WHERE root_id=?1
+           AND (folder=?2 OR substr(folder, 1, length(?2) + 1) = ?2 || '/')"
+    } else {
+        "SELECT id FROM images WHERE root_id=?1 AND folder=?2"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![root_id, folder], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Clear every hidden-folder rule and restore all hidden rows to visible.
+pub fn unhide_all_folders(conn: &Connection) -> rusqlite::Result<u64> {
+    let tx = conn.unchecked_transaction()?;
+    let before: i64 = tx.query_row("SELECT COUNT(*) FROM images WHERE hidden=1", [], |r| {
+        r.get(0)
+    })?;
+    tx.execute("DELETE FROM hidden_folders", [])?;
+    tx.execute("UPDATE images SET hidden=0 WHERE hidden=1", [])?;
+    tx.commit()?;
+    Ok(before.max(0) as u64)
+}
+
+fn push_folder_ancestors(folders: &mut BTreeSet<String>, path: &str) {
+    let mut current = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(part);
+        folders.insert(current.clone());
+    }
+}
+
+fn is_folder_under_or_equal(folder: &str, rule: &str) -> bool {
+    folder == rule
+        || (folder.len() > rule.len()
+            && folder.starts_with(rule)
+            && folder.as_bytes().get(rule.len()) == Some(&b'/'))
+}
+
+/// Build the folder visibility tree for all enabled roots. Fetched only when
+/// Settings opens; folders with only hidden images and empty ancestor nodes
+/// are included so hidden rules remain addressable.
+pub fn list_folder_tree(conn: &Connection) -> rusqlite::Result<Vec<RootFolderTree>> {
+    let mut root_stmt =
+        conn.prepare("SELECT id, path, online FROM roots WHERE enabled=1 ORDER BY id")?;
+    let roots: Vec<(i64, String, bool)> = root_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(root_stmt);
+
+    let mut out = Vec::with_capacity(roots.len());
+    for (root_id, root_path, online) in roots {
+        let rules = list_hidden_folders(conn, root_id)?;
+        let rule_set: std::collections::HashSet<&str> = rules.iter().map(String::as_str).collect();
+        let mut counts: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut visible_total = 0i64;
+        let mut hidden_total = 0i64;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT folder, hidden, COUNT(*) FROM images
+                 WHERE root_id=?1 AND missing=0
+                 GROUP BY folder, hidden",
+            )?;
+            let rows = stmt.query_map(params![root_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (folder, hidden, count) = row?;
+                if hidden != 0 {
+                    hidden_total += count;
+                    counts.entry(folder).or_default().1 += count;
+                } else {
+                    visible_total += count;
+                    counts.entry(folder).or_default().0 += count;
+                }
+            }
+        }
+        let mut folders: BTreeSet<String> = BTreeSet::new();
+        for folder in counts.keys() {
+            if !folder.is_empty() {
+                push_folder_ancestors(&mut folders, folder);
+            }
+        }
+        for rule in &rules {
+            push_folder_ancestors(&mut folders, rule);
+        }
+        let entries = folders
+            .into_iter()
+            .map(|rel_path| {
+                let (visible_images, hidden_images) =
+                    counts.get(&rel_path).copied().unwrap_or((0, 0));
+                let direct_hidden = rule_set.contains(rel_path.as_str());
+                let inherited_hidden = rules
+                    .iter()
+                    .any(|rule| rule != &rel_path && is_folder_under_or_equal(&rel_path, rule));
+                let name = rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(rel_path.as_str())
+                    .to_string();
+                FolderTreeEntry {
+                    rel_path,
+                    name,
+                    visible_images,
+                    hidden_images,
+                    direct_hidden,
+                    inherited_hidden,
+                    effective_hidden: direct_hidden || inherited_hidden,
+                }
+            })
+            .collect();
+        out.push(RootFolderTree {
+            root_id,
+            root_path,
+            online,
+            visible_images: visible_total,
+            hidden_images: hidden_total,
+            folders: entries,
+            hidden_rules: rules,
+        });
+    }
+    Ok(out)
 }
 
 /// Persist a per-image spoiler flag. Returns false when the image is not in

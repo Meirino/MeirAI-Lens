@@ -15,6 +15,7 @@ import type {
   AppSettings,
   ImageCard as ImageCardType,
   LibraryStatus,
+  RootFolderTree,
   RootInfo,
   SavedFilter,
   SortKey,
@@ -67,6 +68,11 @@ export default function App() {
   const sidebarExpanded = preferences.sidebarExpanded;
   const density = preferences.cardDensity;
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [folderTree, setFolderTree] = useState<RootFolderTree[] | null>(null);
+  const [folderTreeLoading, setFolderTreeLoading] = useState(false);
+  const [folderTreeError, setFolderTreeError] = useState<string | null>(null);
+  const [folderBusyKey, setFolderBusyKey] = useState<string | null>(null);
+  const [revealedSpoilerIds, setRevealedSpoilerIds] = useState<Set<number>>(() => new Set());
   const [view, setView] = useState<ViewMode>("all");
   const [queryInput, setQueryInput] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -210,6 +216,25 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Folder visibility tree is fetched only while Settings is open (no polling).
+  const reloadFolderTree = useCallback(async () => {
+    setFolderTreeLoading(true);
+    try {
+      const tree = await api.listFolderTree();
+      setFolderTree(tree);
+      setFolderTreeError(null);
+    } catch (e) {
+      setFolderTreeError(String(e));
+    } finally {
+      setFolderTreeLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    void reloadFolderTree();
+  }, [settingsOpen, status?.scanSeq, status?.roots?.length, reloadFolderTree]);
 
   // -----------------------------------------------------------------------
   // Status polling + scan-driven refreshes
@@ -583,6 +608,96 @@ export default function App() {
     }
   }, [removingRoot, removing, syncVisibleImages, refreshStatusNow]);
 
+  const refreshAfterVisibilityChange = useCallback(async () => {
+    setDetailId(null);
+    setQuickId(null);
+    pendingFavoritesRefreshRef.current = false;
+    pendingListRefreshRef.current = false;
+    overlayIdsRef.current = { detailId: null, quickId: null };
+    syncVisibleImages([]);
+    clearImageUrlCaches();
+    await refreshStatusNow();
+    setDataVersion((v) => v + 1);
+    await reloadFolderTree();
+  }, [syncVisibleImages, refreshStatusNow, reloadFolderTree]);
+
+  const handleToggleFolderHidden = useCallback(
+    async (rootId: number, relPath: string, hide: boolean) => {
+      if (folderBusyKey) return;
+      setFolderBusyKey(`${rootId}|${relPath}`);
+      try {
+        const change = hide
+          ? await api.hideFolder(rootId, relPath)
+          : await api.unhideFolder(rootId, relPath);
+        await refreshAfterVisibilityChange();
+        const count = change.changedImages.toLocaleString("en-US");
+        notifyRef.current(
+          hide
+            ? `Hidden ${change.relPath} (${count} ${change.changedImages === 1 ? "image" : "images"})`
+            : `Showing ${change.relPath} (${count} restored)`,
+        );
+      } catch (e) {
+        notifyRef.current(String(e), "error");
+        await reloadFolderTree();
+      } finally {
+        setFolderBusyKey(null);
+      }
+    },
+    [folderBusyKey, refreshAfterVisibilityChange, reloadFolderTree],
+  );
+
+  const handleShowAllFolders = useCallback(async () => {
+    if (folderBusyKey) return;
+    setFolderBusyKey("*");
+    try {
+      const restored = await api.unhideAllFolders();
+      await refreshAfterVisibilityChange();
+      notifyRef.current(
+        `Showing all subfolders (${restored.toLocaleString("en-US")} ${
+          restored === 1 ? "image" : "images"
+        } restored)`,
+      );
+    } catch (e) {
+      notifyRef.current(String(e), "error");
+      await reloadFolderTree();
+    } finally {
+      setFolderBusyKey(null);
+    }
+  }, [folderBusyKey, refreshAfterVisibilityChange, reloadFolderTree]);
+
+  const toggleSpoiler = useCallback(async (card: ImageCardType) => {
+    const target = !card.spoiled;
+    const snapshot = card.spoiled;
+    setItems((prev) =>
+      prev.map((item) => (item.id === card.id ? { ...item, spoiled: target } : item)),
+    );
+    setRevealedSpoilerIds((prev) => {
+      if (!prev.has(card.id)) return prev;
+      const next = new Set(prev);
+      next.delete(card.id);
+      return next;
+    });
+    try {
+      const ok = await api.setSpoiler(card.id, target);
+      if (!ok) throw new Error("Image is no longer in the catalog");
+      notifyRef.current(target ? "Image spoiled" : "Spoiler removed");
+    } catch (e) {
+      setItems((prev) =>
+        prev.map((item) => (item.id === card.id ? { ...item, spoiled: snapshot } : item)),
+      );
+      notifyRef.current(String(e), "error");
+    }
+  }, []);
+
+  const revealSpoiler = useCallback((id: number) => {
+    setRevealedSpoilerIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
   const handleRemoveToken = useCallback(
     (token: string) => {
       if (view === "favorites" && token === "is:favorite") {
@@ -824,12 +939,15 @@ export default function App() {
               onLoadMore={loadMore}
               onClearFilters={clearFilters}
               onVisibleChange={syncVisibleImages}
+              revealedSpoilerIds={revealedSpoilerIds}
+              onRevealSpoiler={revealSpoiler}
               onOpenDetail={setDetailId}
               onQuickLook={(id) => {
                 setDetailId(null);
                 setQuickId(id);
               }}
               onToggleFavorite={(card) => void toggleFavorite(card)}
+              onToggleSpoiler={(card) => void toggleSpoiler(card)}
               onReveal={handleReveal}
               onOpenExternal={handleOpenExternal}
             />
@@ -850,6 +968,8 @@ export default function App() {
           }}
           onFilter={handleFilterFromDetail}
           onToggleFavorite={(card) => void toggleFavorite(card)}
+          revealed={revealedSpoilerIds.has(detailCard.id)}
+          onRevealSpoiler={revealSpoiler}
           onReveal={handleReveal}
           onOpenExternal={handleOpenExternal}
           onQuickLook={(id) => {
@@ -877,6 +997,8 @@ export default function App() {
           }}
           onOpenDetail={openDetailFromQuick}
           onToggleFavorite={(card) => void toggleFavorite(card)}
+          revealed={revealedSpoilerIds.has(quickCard.id)}
+          onRevealSpoiler={revealSpoiler}
           onReveal={handleReveal}
           onOpenExternal={handleOpenExternal}
         />
@@ -889,11 +1011,20 @@ export default function App() {
           adding={adding}
           removing={removing}
           suspended={removingRoot != null}
+          folderTree={folderTree}
+          folderTreeLoading={folderTreeLoading}
+          folderTreeError={folderTreeError}
+          folderBusyKey={folderBusyKey}
           onChange={updatePreferences}
           onClose={() => setSettingsOpen(false)}
           onAddFolder={() => void handleAddFolder()}
           onRemoveFolder={handleRemoveFolderRequest}
           onRescan={handleRescan}
+          onToggleFolderHidden={(rootId, relPath, hide) =>
+            void handleToggleFolderHidden(rootId, relPath, hide)
+          }
+          onShowAllFolders={() => void handleShowAllFolders()}
+          onRefreshFolderTree={() => void reloadFolderTree()}
         />
       )}
 

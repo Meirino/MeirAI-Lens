@@ -96,6 +96,33 @@ export interface RemovedRoot {
   removedImages: number;
 }
 
+export interface FolderVisibilityChange {
+  rootId: number;
+  relPath: string;
+  hidden: boolean;
+  changedImages: number;
+}
+
+export interface FolderTreeEntry {
+  relPath: string;
+  name: string;
+  visibleImages: number;
+  hiddenImages: number;
+  directHidden: boolean;
+  inheritedHidden: boolean;
+  effectiveHidden: boolean;
+}
+
+export interface RootFolderTree {
+  rootId: number;
+  rootPath: string;
+  online: boolean;
+  visibleImages: number;
+  hiddenImages: number;
+  folders: FolderTreeEntry[];
+  hiddenRules: string[];
+}
+
 export interface ScanStatus {
   running: boolean;
   phase: string;

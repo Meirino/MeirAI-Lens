@@ -3,79 +3,98 @@
 All notable changes to MeirAI Lens are documented here. Releases follow the
 `0.<GitHub milestone number>.<completed issues on that milestone>` scheme.
 
-## v0.6.4-rc.1 — 2027-01-02
+## v0.6.7 — 2027-01-02
 
-Milestone 5 pre-release candidate (GitHub milestone #6; M5-01–M5-04 complete,
-4 issues). Themes, hidden-subfolder filtering and spoiler persistence are
-included; the folder-tree UI, spoiler card UI and final benchmark/docs pass
-remain in M5-05–M5-07.
+**Milestone 5 complete** — Settings, themes & folder visibility (GitHub
+milestone #6; all 7 issues M5-01–M5-07 completed).
 
 ### Added
 
 - **Settings menu shell and typed preferences (M5-01):** open Settings from the
-  sidebar gear button or `Ctrl+,`. The dialog has Appearance (theme preference
-  and card density), Folders (Add/Rescan/Remove plus root list), and About
+  sidebar gear button or `Ctrl+,`. The dialog has Appearance (theme picker and
+  card density), Folders (Add/Rescan/Remove plus root list), and About
   (version, indexed/favorite counts, catalog/cache paths), with focus trapping,
   Escape/backdrop close, and immediate auto-save.
-- Typed `AppSettings` preferences now include `theme` with validated theme IDs
-  and are saved atomically through `save_settings_cmd`; arbitrary key/value
-  writes from the UI were replaced with the typed API.
-- Preferences are mirrored in a versioned local-storage snapshot read before
-  first paint; legacy `meirai-lens.density` and `meirai-lens.sidebarExpanded`
-  keys migrate automatically to the typed store and catalog `settings` table.
+- Typed `AppSettings` preferences include `theme` with validated theme IDs and
+  are saved atomically through `save_settings_cmd`; arbitrary key/value writes
+  from the UI were replaced with the typed API. Preferences are mirrored in a
+  versioned local-storage snapshot read before first paint; legacy
+  `meirai-lens.density`/`meirai-lens.sidebarExpanded` keys migrate
+  automatically.
 - **14 explicit CSS themes (M5-02):** Catppuccin Latte/Mocha, Solarized
   Light/Dark, Rosé Pine Dawn/Main, Gruvbox Light/Dark, Tokyo Night Day/Night,
-  GitHub Light/Dark and Nord Snow Storm/Polar Night. Settings → Appearance now
+  GitHub Light/Dark and Nord Snow Storm/Polar Night. Settings → Appearance
   shows the grouped family picker with exact chart-colour previews; theme
   switching updates `data-theme`/CSS variables only and persists immediately.
-  All hardcoded UI colours were replaced by theme tokens (surfaces, sidebar,
-  scrollbars, dialogs, overlays, raw viewer, toasts, skeletons, danger states).
-- **Schema v4 hidden-folder and spoiler model (M5-03):** adds
+  All hardcoded UI colours were moved to theme tokens.
+- **Schema v4 hidden-folder and spoiler model (M5-03):**
   `hidden_folders(root_id, rel_path, created_at)` with root cascade,
-  `images.hidden`/`images.spoiled`, hidden-aware browse indexes and
-  root+folder index. Hide/unhide support recursive root-relative subtrees,
-  nested explicit rules (child stays hidden after parent unhide), normalised
-  paths, and preserve catalog metadata/favorites/caches; scans inherit hidden
-  state for new files inside hidden folders. `set_spoiler` persists per-image
-  spoiler flags (surviving rescans) and card/detail projections expose
-  `spoiled`; Tauri exposes `set_spoiler_cmd`.
+  `images.hidden`/`images.spoiled`, hidden-aware browse indexes and covering
+  `(root_id, missing, folder, hidden)` visibility index. Hide/unhide support
+  recursive root-relative subtrees, nested explicit rules (child stays hidden
+  after parent unhide), normalised paths, preserve metadata/favorites/caches,
+  and scans inherit hidden state for new files.
 - **Hidden-folder filtering (M5-04):** gallery/search/FTS queries, result
   counts, favorite count, root counts, card/detail/source lookups and the
-  background thumbnail queue all exclude hidden rows while preserving their
-  favorites, metadata and cached thumbnails for instant unhide.
-- Benchmark harness additions: `migrate-catalog`, `hide-folder`, and
-  `search-bench --plans` (prints `EXPLAIN QUERY PLAN` for browse/text/filter).
+  background thumbnail queue exclude hidden rows while preserving favorites,
+  metadata and cached thumbnails for instant unhide.
+- **Settings → Folders hidden-subfolder UI (M5-05):** Settings opens a lazily
+  fetched root/subfolder tree with direct/rolled-up visible and hidden counts,
+  search filter, collapse/expand, nested inherited-hidden state, per-folder
+  eye toggles, refresh, and **Show all** reset. Hiding cancels queued
+  thumbnail jobs while keeping cached files, updates gallery/search/Favorites/
+  counts live, and unhide restores without rescan; root Add/Remove/Rescan stay
+  available.
+- **Spoiler blur UI (M5-06):** new EyeOff toggle in every card action strip
+  persists `spoiled`; spoiled images render blurred in gallery cards, detail
+  overlay and quick look with a temporary session reveal (click / Reveal
+  spoiler) that never clears the persisted flag. Unspoil restores normal
+  rendering; CSS-only blur leaves thumbnails/cache keys untouched.
+- **Benchmarks/docs (M5-07):** `migrate-catalog`, `hide-folder`,
+  `folder-tree` and `search-bench --plans` benchmark commands;
+  `scripts/ui_folders_spoilers_smoke.py` UI coverage; benchmark history now 41
+  rows with `migrate_ms`, `hide_ms`, `unhide_ms`, `folder_tree_ms` columns.
 
 ### Verification
 
-- `cargo test --workspace`: **72 tests passed** (typed settings validation;
-  new `folder_visibility` suite covers v3→v4 migration with preserved user data
-  and FTS integrity, recursive/nested hide rules, sibling/other-root isolation,
-  scan inheritance, hidden search/counts/thumbnail-queue filtering, spoiler
-  persistence across rescans, and root-removal cleanup).
-- `npm.cmd run build`: passed.
-- `cargo fmt --all -- --check`: clean.
-- `scripts/ui_smoke.py`: **44 checks passed** against the v0.6.4-rc.1 release
-  executable, including all 14 themes applying exact chart
-  canvas/surface/text/accent tokens and persisting the selected theme; a CDP
-  probe also verified `set_spoiler_cmd` round-trips through card/detail values.
+- `cargo test --workspace`: **73 tests passed** (including 4
+  `folder_visibility` tests covering v3→v4 migration, recursive/nested rules,
+  scan inheritance, thumbnail-queue filtering, folder tree/ancestors/Show all,
+  spoiler persistence and root cleanup).
+- `npm.cmd run build`: passed. `cargo fmt --all -- --check`: clean.
+- `scripts/ui_smoke.py`: **44 checks passed** (Settings, 14 themes exact chart
+  tokens/persistence, density, root actions, About).
+- `scripts/ui_folders_spoilers_smoke.py`: **15 checks passed** against the
+  release executable (tree expand/collapse, hide/unhide live gallery
+  update, search exclusion, inherited child state, nested rule persistence,
+  Show all, spoiler card/quick-look/detail blur, temporary reveal, unspoil).
 
-### Real-library pre-release benchmarks (copies of real catalogs)
+### Real-library final benchmarks (copies of real catalogs)
 
-- **v3→v4 migration:** fast 1,341-image catalog **12.64 ms** (6.2→6.4 MB);
-  cold 22,491-image catalog **75.78 ms** (67.0→68.6 MB).
-- **Hide/unhide:** fast `Persona` (265 images) **8.26 / 8.55 ms**; cold
-  `stable diffusion local` (9,351 images) **247.82 / 273.84 ms**; cold
-  `ComfyUI/Persona` (2,915 images) **96.52 / 89.19 ms**. No FTS or file I/O.
+- **v3→v4 migration:** fast 1,341-image catalog **13.83 ms** (6.2→6.4 MB);
+  cold 22,491-image catalog **104.37 ms** (67.0→69.3 MB, including covering
+  folder-visibility index).
+- **Hide/unhide:** fast `Persona` (265 images) **7.88 / 8.21 ms**; cold
+  `stable diffusion local` (9,351 images) **245.18 / 253.19 ms**; cold
+  `ComfyUI/Persona` (2,915 images) **82.63 / 80.72 ms**. No FTS or file I/O;
+  cached thumbnails retained.
+- **Settings folder tree (`list_folder_tree`):** fast **0.32 ms** (1 root, 21
+  folders); cold **2.91 ms** (1 root, 64 folders). The covering
+  `(root_id, missing, folder, hidden)` index reduced the cold fetch from an
+  initial 308 ms scan to ~3 ms.
 - **Search vs M1-14 (`search-bench` reruns):**
-  - Fast: browse p50 0.22 ms (was 0.19), broad text 1.25 ms (was 1.03),
-    common model 1.30–1.33 ms, rare model 0.63–0.65 ms.
-  - Cold: browse p50 1.02–1.07 ms (was 0.89), broad text 7.45–7.53 ms
+  - Fast: browse p50 0.22 ms (was 0.19), broad text 1.25–1.29 ms (was 1.03),
+    common model 1.27–1.33 ms, rare model 0.63–0.65 ms.
+  - Cold: browse p50 1.02–1.07 ms (was 0.89), broad text 7.45–7.59 ms
     (was 6.66–6.81), common model 3.40–3.55 ms (was 3.04–3.05), rare model
-    0.85–0.88 ms (was 0.87).
-  - Browse/filter plans use `idx_images_browse_old_visible`; text queries keep
-    the two-phase FTS plan. The `hidden=0` predicate adds a small measurable
-    overhead (~0.6–0.9 ms cold broad text) but remains single-digit ms.
+    0.85–0.90 ms (was 0.87).
+  - Browse/filter plans use `idx_images_browse_old_visible`; text keeps the
+    two-phase FTS plan. The `hidden=0` predicate adds ~0.6–0.9 ms cold broad
+    text overhead but remains single-digit ms.
+- **Spoiled-card scroll (21 demo cards, all spoiled, 1.4 s rAF sample):**
+  normal 232 frames avg **6.06 ms**, p95 6.20 ms; all-spoiled 231 frames avg
+  **6.09 ms**, p95 6.20 ms (single max 13.90 ms) — CSS blur is effectively
+  free at this scale.
 
 ## v0.2.15 — 2026-12-30
 

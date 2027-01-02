@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MeirAI Lens",
-  "version": "0.6.4-rc.1",
+  "version": "0.6.7",
   "identifier": "com.meirino.meirailens",
   "mainBinaryName": "meirai-lens",
   "build": {

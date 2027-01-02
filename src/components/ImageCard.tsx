@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from "react";
-import { ExternalLink, Eye, FolderOpen, Heart, ImageOff } from "lucide-react";
+import { ExternalLink, Eye, EyeOff, FolderOpen, Heart, ImageOff } from "lucide-react";
 import type { ImageCard as ImageCardType } from "../types";
 import { ensureThumbUrl, peekThumbUrl } from "../api";
 
@@ -7,6 +7,7 @@ export interface CardActions {
   onOpenDetail: (id: number) => void;
   onQuickLook: (id: number) => void;
   onToggleFavorite: (card: ImageCardType) => void;
+  onToggleSpoiler: (card: ImageCardType) => void;
   onReveal: (id: number) => void;
   onOpenExternal: (id: number) => void;
 }
@@ -20,7 +21,9 @@ interface Props extends CardActions {
   actionHeight: number;
   tabStop: boolean;
   active: boolean;
+  revealed: boolean;
   onFocusCard: (id: number) => void;
+  onRevealSpoiler: (id: number) => void;
 }
 
 function ImageCardImpl({
@@ -32,15 +35,19 @@ function ImageCardImpl({
   actionHeight,
   tabStop,
   active,
+  revealed,
   onFocusCard,
   onOpenDetail,
   onQuickLook,
   onToggleFavorite,
+  onToggleSpoiler,
   onReveal,
   onOpenExternal,
+  onRevealSpoiler,
 }: Props) {
   const [src, setSrc] = useState<string | null>(() => peekThumbUrl(card.id));
   const [failed, setFailed] = useState(false);
+  const blurred = card.spoiled && !revealed;
 
   useEffect(() => {
     let alive = true;
@@ -66,7 +73,7 @@ function ImageCardImpl({
     <div
       className={`card${active ? " is-active" : ""}`}
       role="gridcell"
-      aria-label={`${card.filename}${card.favorite ? ", favorite" : ""}`}
+      aria-label={`${card.filename}${card.favorite ? ", favorite" : ""}${card.spoiled ? ", spoiled" : ""}`}
       aria-selected={active}
       data-card-id={card.id}
       tabIndex={tabStop ? 0 : -1}
@@ -91,6 +98,20 @@ function ImageCardImpl({
           }}
         >
           <Heart size={16} strokeWidth={1.8} fill={card.favorite ? "currentColor" : "none"} />
+        </button>
+        <button
+          type="button"
+          className={`icon-btn${card.spoiled ? " is-spoiled" : ""}`}
+          aria-label={card.spoiled ? "Remove spoiler" : "Spoil image"}
+          aria-pressed={card.spoiled}
+          title={card.spoiled ? "Remove spoiler" : "Spoil image"}
+          tabIndex={-1}
+          onClick={(e) => {
+            stop(e);
+            onToggleSpoiler(card);
+          }}
+        >
+          <EyeOff size={16} strokeWidth={1.8} />
         </button>
         <button
           type="button"
@@ -134,12 +155,20 @@ function ImageCardImpl({
       </div>
       <button
         type="button"
-        className="card-image"
+        className={`card-image${blurred ? " is-spoiled" : ""}`}
         style={{ height: imageHeight }}
-        aria-label={`Open details for ${card.filename}`}
-        title={card.filename}
+        aria-label={
+          blurred ? `Reveal spoiler for ${card.filename}` : `Open details for ${card.filename}`
+        }
+        title={blurred ? "Spoiler — click to reveal" : card.filename}
         tabIndex={-1}
-        onClick={() => onOpenDetail(card.id)}
+        onClick={() => {
+          if (blurred) {
+            onRevealSpoiler(card.id);
+            return;
+          }
+          onOpenDetail(card.id);
+        }}
       >
         {src && !failed ? (
           <img
@@ -155,6 +184,13 @@ function ImageCardImpl({
           </span>
         ) : (
           <span className="card-skeleton" aria-hidden="true" />
+        )}
+        {blurred && (
+          <span className="card-spoiler-overlay" aria-hidden="true">
+            <EyeOff size={18} strokeWidth={1.8} />
+            <span className="card-spoiler-title">Spoiler</span>
+            <span className="card-spoiler-hint">Click to reveal</span>
+          </span>
         )}
       </button>
     </div>
