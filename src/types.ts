@@ -175,6 +175,8 @@ export type ThemeId =
   | "nord-snow-storm"
   | "nord-polar-night";
 
+export type ScanProfile = "auto" | "ssd" | "hdd";
+
 /** Typed preferences mirrored in the catalog `settings` table. */
 export interface AppSettings {
   sidebarExpanded: boolean;
@@ -182,4 +184,5 @@ export interface AppSettings {
   cardCaptions: string[];
   language: string;
   theme: ThemeId;
+  scanProfile: ScanProfile;
 }

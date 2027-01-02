@@ -757,6 +757,11 @@ pub fn normalize_settings(mut settings: AppSettings) -> AppSettings {
     } else {
         DEFAULT_THEME.into()
     };
+    settings.scan_profile = match settings.scan_profile.trim() {
+        "ssd" => "ssd".into(),
+        "hdd" => "hdd".into(),
+        _ => "auto".into(),
+    };
     settings
 }
 
@@ -767,6 +772,7 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
         card_captions: Vec::new(),
         language: "en".into(),
         theme: DEFAULT_THEME.into(),
+        scan_profile: "auto".into(),
     });
     if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
         if let Ok(rows) =
@@ -787,6 +793,7 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
                     }
                     "language" => settings.language = value,
                     "theme" => settings.theme = value,
+                    "scan_profile" => settings.scan_profile = value,
                     _ => {}
                 }
             }
@@ -800,7 +807,7 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
 pub fn store_settings(conn: &Connection, settings: &AppSettings) -> rusqlite::Result<AppSettings> {
     let normalized = normalize_settings(settings.clone());
     let tx = conn.unchecked_transaction()?;
-    let rows: [(&str, String); 5] = [
+    let rows: [(&str, String); 6] = [
         (
             "sidebar_expanded",
             if normalized.sidebar_expanded {
@@ -813,6 +820,7 @@ pub fn store_settings(conn: &Connection, settings: &AppSettings) -> rusqlite::Re
         ("card_captions", normalized.card_captions.join(",")),
         ("language", normalized.language.clone()),
         ("theme", normalized.theme.clone()),
+        ("scan_profile", normalized.scan_profile.clone()),
     ];
     for (key, value) in rows {
         tx.execute(

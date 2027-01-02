@@ -1,4 +1,4 @@
-import type { AppSettings, CardDensity, ThemeId } from "../types";
+import type { AppSettings, CardDensity, ScanProfile, ThemeId } from "../types";
 
 /** Versioned localStorage mirror read synchronously before first paint. */
 export const PREFERENCES_STORAGE_KEY = "meirai-lens.preferences.v1";
@@ -6,6 +6,8 @@ export const LEGACY_SIDEBAR_KEY = "meirai-lens.sidebarExpanded";
 export const LEGACY_DENSITY_KEY = "meirai-lens.density";
 
 export const DEFAULT_THEME: ThemeId = "catppuccin-mocha";
+
+export const SCAN_PROFILE_IDS: readonly ScanProfile[] = ["auto", "ssd", "hdd"];
 
 export const THEME_IDS: readonly ThemeId[] = [
   "catppuccin-latte",
@@ -300,12 +302,26 @@ export const CARD_DENSITY_OPTIONS: ReadonlyArray<{
   { key: "large", label: "L", title: "Large cards", description: "Bigger previews" },
 ];
 
+export const SCAN_PROFILE_OPTIONS: ReadonlyArray<{
+  key: ScanProfile;
+  label: string;
+  description: string;
+}> = [
+  { key: "auto", label: "Auto", description: "Detect HDD/SSD per folder" },
+  { key: "ssd", label: "Fast SSD", description: "Use bounded parallel scan (2 workers)" },
+  { key: "hdd", label: "Spinning HDD", description: "Single reader avoids seek thrash" },
+];
+
 function isCardDensity(value: unknown): value is CardDensity {
   return value === "small" || value === "medium" || value === "large";
 }
 
 function isThemeId(value: unknown): value is ThemeId {
   return typeof value === "string" && (THEME_IDS as readonly string[]).includes(value);
+}
+
+function isScanProfile(value: unknown): value is ScanProfile {
+  return value === "auto" || value === "ssd" || value === "hdd";
 }
 
 function viewportSidebarDefault(): boolean {
@@ -332,6 +348,7 @@ export function normalizeAppSettings(
     cardCaptions: captions,
     language: rawLanguage && rawLanguage.length <= 16 ? rawLanguage : "en",
     theme: isThemeId(raw.theme) ? raw.theme : DEFAULT_THEME,
+    scanProfile: isScanProfile(raw.scanProfile) ? raw.scanProfile : "auto",
   };
 }
 
@@ -363,6 +380,7 @@ export function readBootPreferences(): AppSettings {
           cardCaptions: [],
           language: "en",
           theme: DEFAULT_THEME,
+          scanProfile: "auto",
           ...legacy,
         },
         sidebarFallback,
@@ -410,6 +428,7 @@ export function settingsEqual(a: AppSettings, b: AppSettings): boolean {
     a.cardDensity === b.cardDensity &&
     a.language === b.language &&
     a.theme === b.theme &&
+    a.scanProfile === b.scanProfile &&
     a.cardCaptions.length === b.cardCaptions.length &&
     a.cardCaptions.every((value, index) => value === b.cardCaptions[index])
   );
@@ -425,6 +444,7 @@ export function isDefaultAppSettings(settings: AppSettings): boolean {
         cardCaptions: [],
         language: "en",
         theme: DEFAULT_THEME,
+        scanProfile: "auto",
       },
       true,
     ),

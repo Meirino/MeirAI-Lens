@@ -3,6 +3,71 @@
 All notable changes to MeirAI Lens are documented here. Releases follow the
 `0.<GitHub milestone number>.<completed issues on that milestone>` scheme.
 
+## v0.7.4 — 2027-01-02
+
+**Milestone 6 Phase 1 — immediate performance wins** (GitHub milestone #7,
+4 of 8 issues completed: M6-01, M6-02, M6-04, M6-06). Remaining issues:
+M6-03 single-pass search, M6-05 incremental masonry, M6-07 optional JPEG
+decode experiment, M6-08 final verification/release.
+
+### Added
+
+- **Storage-aware scan tuning (M6-01):** typed `scanProfile` preference
+  (`auto` / `ssd` / `hdd`, default `auto`) in `AppSettings` and
+  Settings → Appearance. Windows probes each root volume with
+  `StorageDeviceSeekPenaltyProperty`: HDD uses **1** metadata-scan worker to
+  avoid seek thrash, SSD/unknown keeps **2**. `MEIRAI_LENS_SCAN_WORKERS` still
+  overrides for benchmarks/debugging. New `probe-storage` benchmark command.
+- **Cached library status + pooled SQLite readers (M6-02):** `AppState` now
+  owns a bounded 4-connection query-only `ReadPool` reused by search, detail,
+  thumbnail/preview, filters, folder tree, root readback, watcher sync and
+  other read commands. `library_status` caches roots/visible counts/favorite
+  count keyed by a catalog `library_version`, recomputing only after writes or
+  scan completion while layering live `ScanStatus` on top. Frontend polling is
+  adaptive: 700 ms while scanning, 1500 ms idle.
+- **Idle watcher efficiency (M6-04):** watcher blocks until the next 2 s root
+  sync or debounce deadline instead of waking at 10 Hz, and reuses the reader
+  pool for root sync / online checks.
+- **Conditional cache prune + throttled mtime touches (M6-06):**
+  `CacheMaintenance` tracks the last full prune; scans that change nothing skip
+  a full prune inside the 300 s window, while startup/resume, root removal,
+  changed-fingerprint scans and manual prune still force validation. Visible
+  cache hits younger than 60 s skip the write-open `set_modified` call.
+- **Performance infographic & diagnostics:** `read_pool_stats_cmd` exposes
+  pool opened/checkout counts and status-cache recomputes for local probes;
+  `docs/assets/performance-v0.7.4.png` visualizes real-library comparisons
+  (`scripts/make_performance_graphic.py`).
+
+### Verification
+
+- `cargo test --workspace`: **78 tests passed** (new tests: scan-profile
+  resolver, read-pool reuse, cache-maintenance interval, watcher wait timeout,
+  mtime-touch throttling).
+- `npm.cmd run build`: passed. `cargo fmt --all -- --check`: clean.
+- `scripts/ui_smoke.py`: **46 checks passed** against the v0.7.4 release
+  executable (including Auto/SSD/HDD scan profile UI + auto-save).
+- `scripts/ui_folders_spoilers_smoke.py`: **15 checks passed**.
+- Local idle probe (10 s): read-pool `opened` stayed **3**, status-cache
+  recomputes stayed **1** (0 new status DB work while UI polled every 1500 ms);
+  only watcher root-sync checkouts increased (5 in 10 s).
+
+### Real-library benchmarks (vs v0.6.7)
+
+| Metric | v0.6.7 | v0.7.4 | Result |
+|---|---:|---:|---|
+| Storage probe | n/a | C: SSD→2 workers; J: HDD→1 worker | auto detection works |
+| Cold HDD fresh scan (1 worker vs 2) | 642.96 s / 28.59 ms/file (22,491 files) | **411.38 s / 17.14 ms/file** (23,999 files) | **-36% wall, -40% ms/file** despite +6.7% files |
+| Cold HDD workers (auto) | 2 (default) | **1** for HDD | avoids seek thrash |
+| Idle status DB work per 10 s | 700 ms poll → ~14 reader opens + aggregate passes | **0 new connections, 0 status recomputes** | cached + pooled |
+| Idle watcher wakeups | ~10/s | **0.5/s** | 20× fewer |
+| Fast search p50 (browse / broad text) | 0.22 / 1.25–1.29 ms | 0.22 / 1.24–1.29 ms | unchanged (algorithm untouched; noise) |
+| Cold search p50 (browse / broad text) | 1.02–1.07 / 7.45–7.59 ms | 1.01–1.11 / 7.08–7.92 ms | unchanged (algorithm untouched; noise) |
+| Prune pass (fast 1,341-file copy) | 16.47 ms | 18.18 ms | same (noise; conditional skip/mtime throttle unit-tested) |
+| Folder tree (fast / cold) | 0.32 / 2.91 ms | 0.89 / 6.22 ms | same ms-scale (cold run noise) |
+
+Full graphic: `docs/assets/performance-v0.7.4.png` · history:
+`benchmarks/history.csv` (45 rows).
+
 ## v0.6.7 — 2027-01-02
 
 **Milestone 5 complete** — Settings, themes & folder visibility (GitHub

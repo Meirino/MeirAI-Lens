@@ -806,12 +806,29 @@ struct CacheFile {
     modified: SystemTime,
 }
 
+/// Minimum age before a visible cache hit rewrites the file mtime. Recent hits
+/// skip the write-open entirely; LRU recency only needs coarse granularity.
+const TOUCH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Track cache usage for LRU: update mtime on visible cache hits. Background
 /// enqueues deliberately do not touch files, so only actual usage refreshes
-/// recency.
+/// recency. Recently touched files skip the write-open to avoid metadata writes
+/// on every visible remount.
 fn touch_cache_file(path: &Path) {
+    let now = SystemTime::now();
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(modified) = meta.modified() {
+            if now
+                .duration_since(modified)
+                .map(|age| age < TOUCH_MIN_INTERVAL)
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+    }
     if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
+        let _ = file.set_modified(now);
     }
 }
 
@@ -1191,6 +1208,32 @@ mod tests {
         assert_eq!(report.protected_files, 2);
         assert_eq!(report.remaining_files, 2);
         assert_eq!(report.remaining_bytes, 2000);
+    }
+
+    #[test]
+    fn touch_cache_file_throttles_recent_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.jpg");
+        fs::write(&path, b"cache").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(300);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        touch_cache_file(&path);
+        let touched = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            touched.duration_since(old).unwrap() >= Duration::from_secs(200),
+            "old cache file should be touched"
+        );
+
+        // A second hit inside the 60 s window must not rewrite mtime.
+        touch_cache_file(&path);
+        let again = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(again, touched, "recent touch should be throttled");
     }
 
     #[test]

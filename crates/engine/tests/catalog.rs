@@ -171,6 +171,7 @@ fn typed_settings_round_trip_validate_and_persist() {
         assert!(defaults.card_captions.is_empty());
         assert_eq!(defaults.language, "en");
         assert_eq!(defaults.theme, DEFAULT_THEME);
+        assert_eq!(defaults.scan_profile, "auto");
 
         let wanted = AppSettings {
             sidebar_expanded: false,
@@ -178,6 +179,7 @@ fn typed_settings_round_trip_validate_and_persist() {
             card_captions: vec!["prompt".into(), "model".into()],
             language: "es".into(),
             theme: "nord-polar-night".into(),
+            scan_profile: "hdd".into(),
         };
         assert_eq!(store_settings(&conn, &wanted).unwrap(), wanted);
         assert_eq!(load_settings(&conn), wanted);
@@ -189,6 +191,7 @@ fn typed_settings_round_trip_validate_and_persist() {
             card_captions: vec![" prompt ".into(), "".into(), "model".into()],
             language: "".into(),
             theme: "not-a-theme".into(),
+            scan_profile: "usb?".into(),
         };
         let stored = store_settings(&conn, &messy).unwrap();
         assert!(stored.sidebar_expanded);
@@ -199,6 +202,7 @@ fn typed_settings_round_trip_validate_and_persist() {
         );
         assert_eq!(stored.language, "en");
         assert_eq!(stored.theme, DEFAULT_THEME);
+        assert_eq!(stored.scan_profile, "auto");
         assert_eq!(load_settings(&conn), stored);
     }
     // Re-open the catalog: the typed settings persist across restarts.

@@ -13,6 +13,7 @@
 //!   meirai-lens-bench migrate-catalog --db <catalog.sqlite>
 //!   meirai-lens-bench hide-folder --db <catalog.sqlite> --folder <rel> [--root-id N] [--unhide]
 //!   meirai-lens-bench folder-tree --db <catalog.sqlite>
+//!   meirai-lens-bench probe-storage --path <dir>
 //!
 //! Benchmarks always run against real image folders opened read-only:
 //!   Fast local library:  C:\Users\JJMei\ComfyUI\output   (~1.3k images, SSD)
@@ -934,6 +935,22 @@ fn main() {
             bytes_before as f64 / (1024.0 * 1024.0),
             db_file_size(Path::new(&db)) as f64 / (1024.0 * 1024.0),
             elapsed_ms
+        );
+        return;
+    }
+    if cmd == "probe-storage" {
+        let path = opt(&opts, "path").expect("--path is required for probe-storage");
+        let probe = meirai_lens_engine::sys::path_incurs_seek_penalty(Path::new(&path));
+        let workers_auto = meirai_lens_engine::sys::resolve_scan_io_workers("auto", probe, None);
+        let workers_hdd = meirai_lens_engine::sys::resolve_scan_io_workers("hdd", probe, None);
+        let workers_ssd = meirai_lens_engine::sys::resolve_scan_io_workers("ssd", probe, None);
+        let kind = match probe {
+            Some(true) => "hdd",
+            Some(false) => "ssd",
+            None => "unknown",
+        };
+        println!(
+            "probe-storage: path={path} seek_penalty={probe:?} kind={kind} auto_workers={workers_auto} hdd_workers={workers_hdd} ssd_workers={workers_ssd}"
         );
         return;
     }

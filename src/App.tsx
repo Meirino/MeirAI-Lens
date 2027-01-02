@@ -277,11 +277,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refreshStatusNow();
-    const id = window.setInterval(() => {
-      void refreshStatusNow();
-    }, 700);
-    return () => window.clearInterval(id);
+    const ACTIVE_MS = 700;
+    const IDLE_MS = 1500;
+    let cancelled = false;
+    let timer = 0;
+    const schedule = () => {
+      if (cancelled) return;
+      const delay = statusRef.current?.scan.running ? ACTIVE_MS : IDLE_MS;
+      timer = window.setTimeout(async () => {
+        await refreshStatusNow();
+        schedule();
+      }, delay);
+    };
+    void refreshStatusNow().finally(schedule);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [refreshStatusNow]);
 
   const reloadFilters = useCallback(async () => {

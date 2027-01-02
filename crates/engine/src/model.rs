@@ -221,6 +221,7 @@ pub struct AppSettings {
     pub card_captions: Vec<String>,
     pub language: String,
     pub theme: String,
+    pub scan_profile: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

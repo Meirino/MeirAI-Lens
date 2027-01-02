@@ -13,14 +13,16 @@ use meirai_lens_engine::db::{
 use meirai_lens_engine::index::{
     backfill_stale_metadata, enqueue_background_thumbs, get_image_detail, image_source,
     image_source_with_state, read_raw_metadata, scan_root_with_options, BackfillAction,
-    BackfillOptions, ScanOptions, DEFAULT_SCAN_IO_WORKERS,
+    BackfillOptions, ScanOptions,
 };
 use meirai_lens_engine::model::{
     AppSettings, FolderVisibilityChange, ImageDetail, LibraryStatus, RawMetadataResponse,
     RemovedRoot, RootFolderTree, RootInfo, SavedFilter, ScanStatus, SearchRequest, SearchResponse,
     SortKey, PREVIEW_SPEC, THUMB_SPEC,
 };
+use meirai_lens_engine::rusqlite::Connection;
 use meirai_lens_engine::search::{search_images as engine_search_images, SearchError};
+use meirai_lens_engine::sys::{path_incurs_seek_penalty, resolve_scan_io_workers};
 use meirai_lens_engine::thumbs::{cache_abs_path, CachePruneReport, ThumbService};
 use meirai_lens_engine::watcher::{
     WatchDebouncer, WatchInput, WatchSet, DEFAULT_WATCH_DEBOUNCE_MS,
@@ -33,15 +35,144 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{Manager, State};
 
+/// Minimum interval between full cache-prune passes when nothing changed.
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Throttle/decision state for full cache-prune passes (M6-06).
+struct CacheMaintenance {
+    last_prune: Mutex<Option<Instant>>,
+    interval: Duration,
+}
+
+impl CacheMaintenance {
+    fn new(interval: Duration) -> Self {
+        Self {
+            last_prune: Mutex::new(None),
+            interval,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        match self.last_prune.lock().ok().and_then(|guard| *guard) {
+            Some(last) => now.saturating_duration_since(last) >= self.interval,
+            None => true,
+        }
+    }
+
+    fn mark_pruned(&self, now: Instant) {
+        if let Ok(mut guard) = self.last_prune.lock() {
+            *guard = Some(now);
+        }
+    }
+
+    /// Run a full cache prune when forced (startup/root removal/changed scan)
+    /// or when the periodic interval has elapsed; otherwise skip it.
+    fn prune_if_due(
+        &self,
+        db_path: &Path,
+        thumbs: &Arc<ThumbService>,
+        force: bool,
+    ) -> Result<Option<CachePruneReport>, String> {
+        let now = Instant::now();
+        if !force && !self.due(now) {
+            return Ok(None);
+        }
+        let report = prune_cache_with_catalog(db_path, thumbs)?;
+        self.mark_pruned(Instant::now());
+        Ok(Some(report))
+    }
+}
+
+/// Small bounded pool of query-only SQLite readers (M6-02). Connections are
+/// created lazily, returned after each query, and never shared concurrently.
+struct ReadPool {
+    path: PathBuf,
+    max_conns: usize,
+    idle: Mutex<Vec<Connection>>,
+    opened: AtomicU64,
+    checkouts: AtomicU64,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadPoolStats {
+    opened: u64,
+    checkouts: u64,
+    idle: usize,
+    status_recomputes: u64,
+}
+
+impl ReadPool {
+    fn new(path: PathBuf, max_conns: usize) -> Self {
+        Self {
+            path,
+            max_conns: max_conns.max(1),
+            idle: Mutex::new(Vec::new()),
+            opened: AtomicU64::new(0),
+            checkouts: AtomicU64::new(0),
+        }
+    }
+
+    fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.checkouts.fetch_add(1, Ordering::Relaxed);
+        let pooled = self
+            .idle
+            .lock()
+            .map_err(|_| "reader pool poisoned".to_string())?
+            .pop();
+        let conn = match pooled {
+            Some(conn) => conn,
+            None => {
+                let conn = open_reader(&self.path).map_err(|e| e.to_string())?;
+                self.opened.fetch_add(1, Ordering::Relaxed);
+                conn
+            }
+        };
+        let result = f(&conn);
+        if let Ok(mut idle) = self.idle.lock() {
+            if idle.len() < self.max_conns {
+                idle.push(conn);
+            }
+        }
+        result
+    }
+
+    fn opened(&self) -> u64 {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    fn checkouts(&self) -> u64 {
+        self.checkouts.load(Ordering::Relaxed)
+    }
+
+    fn idle_len(&self) -> usize {
+        self.idle.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
+struct StatusSnapshot {
+    version: u64,
+    roots: Vec<RootInfo>,
+    total_images: i64,
+    favorite_count: i64,
+}
+
 struct ScanController {
     status: Mutex<ScanStatus>,
     running: AtomicBool,
     pending: AtomicBool,
     completed_seq: AtomicU64,
+    /// Bumped after any catalog mutation that changes library counts/root list.
+    library_version: AtomicU64,
     /// Serializes scan starts against root removal. A scan cannot start while
     /// `removing` is set, and removal refuses to run while a scan is active.
     lifecycle: Mutex<()>,
     removing: AtomicBool,
+    maintenance: CacheMaintenance,
 }
 
 /// RAII reset for the `removing` lifecycle flag.
@@ -77,11 +208,20 @@ struct AppState {
     cache_dir: PathBuf,
     thumbs: Arc<ThumbService>,
     scan: Arc<ScanController>,
+    readers: Arc<ReadPool>,
+    status_cache: Mutex<Option<StatusSnapshot>>,
+    status_recomputes: AtomicU64,
     /// First-paint signal from the UI; gates startup scan and backfill (M1-09).
     ui_ready: Arc<AtomicBool>,
     /// Number of active visible thumbnail/preview I/O requests; backfill pauses
     /// while this is non-zero so the UI gets disk/CPU priority (M1-08).
     ui_io_busy: Arc<AtomicUsize>,
+}
+
+impl AppState {
+    fn bump_library_version(&self) {
+        self.scan.library_version.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// RAII counter around visible thumbnail/preview work.
@@ -224,12 +364,12 @@ fn thumb_workers() -> usize {
         .unwrap_or(12)
 }
 
-fn scan_workers() -> usize {
-    std::env::var("MEIRAI_LENS_SCAN_WORKERS")
+fn scan_workers_for_root(root_path: &str, scan_profile: &str) -> usize {
+    let env_override = std::env::var("MEIRAI_LENS_SCAN_WORKERS")
         .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| (1..=16).contains(n))
-        .unwrap_or(DEFAULT_SCAN_IO_WORKERS)
+        .and_then(|s| s.parse::<usize>().ok());
+    let seek_penalty = path_incurs_seek_penalty(Path::new(root_path));
+    resolve_scan_io_workers(scan_profile, seek_penalty, env_override)
 }
 
 /// Thumbnail/preview cache budget in bytes, configurable in MiB (default 2048
@@ -296,6 +436,7 @@ fn trigger_scan(db_path: PathBuf, thumbs: Arc<ThumbService>, scan: Arc<ScanContr
                 s.running = false;
                 s.phase = "idle".into();
             });
+            scan.library_version.fetch_add(1, Ordering::SeqCst);
             scan.completed_seq.fetch_add(1, Ordering::SeqCst);
             scan.running.store(false, Ordering::SeqCst);
             if scan.pending.swap(false, Ordering::SeqCst) {
@@ -312,6 +453,7 @@ fn run_scan_cycle(
     scan: &Arc<ScanController>,
 ) -> Result<(), String> {
     let mut conn = open_catalog(db_path).map_err(|e| e.to_string())?;
+    let settings = load_settings(&conn);
     let roots = list_roots(&conn).map_err(|e| e.to_string())?;
     update_status(scan, |s| {
         s.running = true;
@@ -342,6 +484,7 @@ fn run_scan_cycle(
     // catalog rows lacking cache files immediately at startup, before waiting
     // for the filesystem scan. M1-11: error rows are skipped in the engine.
     let _ = enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, thumbs);
+    let mut scan_changed = false;
     for (root_index, root) in roots.iter().enumerate() {
         let available = online[root_index];
         let _ = set_root_online(&conn, root.id, available);
@@ -360,11 +503,12 @@ fn run_scan_cycle(
         let base_indexed = scan.status.lock().map(|s| s.indexed).unwrap_or(0);
         let base_unchanged = scan.status.lock().map(|s| s.unchanged).unwrap_or(0);
         let base_errors = scan.status.lock().map(|s| s.errors).unwrap_or(0);
+        let workers = scan_workers_for_root(&root.path, &settings.scan_profile);
         let outcome = scan_root_with_options(
             &mut conn,
             root.id,
             &root.path,
-            ScanOptions::with_workers(scan_workers()),
+            ScanOptions::with_workers(workers),
             |progress| {
                 update_status(scan, |s| {
                     s.files_seen = base_seen + progress.files_seen;
@@ -376,6 +520,9 @@ fn run_scan_cycle(
         );
         match outcome {
             Ok(out) => {
+                if out.indexed > 0 || out.missing_marked > 0 {
+                    scan_changed = true;
+                }
                 update_status(scan, |s| {
                     s.files_seen = base_seen + out.files_seen;
                     s.indexed = base_indexed + out.indexed;
@@ -399,7 +546,7 @@ fn run_scan_cycle(
         .map_err(|e| e.message)?;
     drop(conn);
     track_background_thumbs(thumbs, scan);
-    if let Err(err) = prune_cache_with_catalog(db_path, thumbs) {
+    if let Err(err) = scan.maintenance.prune_if_due(db_path, thumbs, scan_changed) {
         eprintln!("MeirAI Lens: cache prune failed: {err}");
     }
     Ok(())
@@ -494,9 +641,9 @@ fn resume_background_queue(
     db_path: &Path,
     thumbs: &Arc<ThumbService>,
     scan: &Arc<ScanController>,
+    readers: &Arc<ReadPool>,
 ) -> Result<(), String> {
-    let conn = open_reader(db_path).map_err(|e| e.to_string())?;
-    let roots = list_roots(&conn).map_err(|e| e.to_string())?;
+    let roots = readers.with_reader(|conn| list_roots(conn).map_err(|e| e.to_string()))?;
     if roots.is_empty() {
         return Ok(());
     }
@@ -508,11 +655,13 @@ fn resume_background_queue(
         .iter()
         .map(|root| Path::new(&root.path).is_dir())
         .collect();
-    enqueue_background_thumbs(&conn, &tuples, thumbs.cache_dir(), &online, thumbs)
-        .map_err(|e| e.message)?;
-    drop(conn);
+    readers.with_reader(|conn| {
+        enqueue_background_thumbs(conn, &tuples, thumbs.cache_dir(), &online, thumbs)
+            .map(|_| ())
+            .map_err(|e| e.message)
+    })?;
     track_background_thumbs(thumbs, scan);
-    if let Err(err) = prune_cache_with_catalog(db_path, thumbs) {
+    if let Err(err) = scan.maintenance.prune_if_due(db_path, thumbs, true) {
         eprintln!("MeirAI Lens: cache prune failed: {err}");
     }
     Ok(())
@@ -564,10 +713,34 @@ fn prune_cache_with_catalog(
 /// (temp/partial/non-image ignored) and coalesced; overflow notices become an
 /// incremental rescan; watcher-triggered scans run low priority and wait while
 /// a visible preview/thumbnail request or another scan is active.
+const WATCH_ROOT_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
+fn watcher_wait_timeout(
+    now: Instant,
+    last_sync: Option<Instant>,
+    debounce_deadline: Option<Instant>,
+) -> Duration {
+    // Block until the next root sync (2 s) or debounce deadline instead of
+    // spinning at 10 Hz while idle. Filesystem events still wake recv immediately.
+    let until_sync = last_sync
+        .map(|last| (last + WATCH_ROOT_SYNC_INTERVAL).saturating_duration_since(now))
+        .unwrap_or(Duration::ZERO);
+    let mut timeout = until_sync.max(Duration::from_millis(1));
+    if let Some(deadline) = debounce_deadline {
+        timeout = timeout.min(
+            deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1)),
+        );
+    }
+    timeout
+}
+
 fn run_watcher_thread(
     db_path: &Path,
     thumbs: &Arc<ThumbService>,
     scan: &Arc<ScanController>,
+    readers: &Arc<ReadPool>,
     ui_ready: &Arc<AtomicBool>,
     ui_io_busy: &Arc<AtomicUsize>,
 ) -> Result<(), String> {
@@ -581,25 +754,21 @@ fn run_watcher_thread(
     loop {
         let now = Instant::now();
         if last_sync
-            .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+            .map(|t| now.saturating_duration_since(t) >= WATCH_ROOT_SYNC_INTERVAL)
             .unwrap_or(true)
         {
-            if let Ok(conn) = open_reader(db_path) {
-                if let Ok(roots) = list_roots(&conn) {
-                    let paths: Vec<PathBuf> = roots
-                        .into_iter()
-                        .map(|root| PathBuf::from(root.path))
-                        .collect();
-                    watcher.sync_roots(&paths);
-                }
+            if let Ok(roots) =
+                readers.with_reader(|conn| list_roots(conn).map_err(|e| e.to_string()))
+            {
+                let paths: Vec<PathBuf> = roots
+                    .into_iter()
+                    .map(|root| PathBuf::from(root.path))
+                    .collect();
+                watcher.sync_roots(&paths);
             }
             last_sync = Some(now);
         }
-        let mut timeout = Duration::from_millis(100);
-        if let Some(deadline) = debouncer.next_deadline() {
-            let until = deadline.saturating_duration_since(Instant::now());
-            timeout = timeout.min(until.max(Duration::from_millis(1)));
-        }
+        let timeout = watcher_wait_timeout(Instant::now(), last_sync, debouncer.next_deadline());
         match rx.recv_timeout(timeout) {
             Ok(input) => debouncer.record(input, Instant::now()),
             Err(RecvTimeoutError::Timeout) => {}
@@ -619,9 +788,8 @@ fn run_watcher_thread(
             // If every enabled root has gone offline, skip the rescan (no
             // watcher-originated error/event storm); re-sync will watch it
             // again when the drive/folder comes back.
-            let any_online = open_reader(db_path)
-                .ok()
-                .and_then(|conn| list_roots(&conn).ok())
+            let any_online = readers
+                .with_reader(|conn| list_roots(conn).map_err(|e| e.to_string()))
                 .map(|roots| roots.iter().any(|root| Path::new(&root.path).is_dir()))
                 .unwrap_or(false);
             if any_online {
@@ -638,26 +806,67 @@ fn run_watcher_thread(
 
 #[tauri::command]
 fn library_status(state: State<'_, AppState>) -> Result<LibraryStatus, String> {
-    let conn = open_reader(&state.db_path).map_err(|e| e.to_string())?;
-    let roots = list_roots(&conn).map_err(|e| e.to_string())?;
+    let version = state.scan.library_version.load(Ordering::SeqCst);
+    let cached = state
+        .status_cache
+        .lock()
+        .map_err(|_| "status cache poisoned".to_string())?
+        .as_ref()
+        .filter(|snapshot| snapshot.version == version)
+        .cloned();
+    let snapshot = match cached {
+        Some(snapshot) => snapshot,
+        None => {
+            state.status_recomputes.fetch_add(1, Ordering::Relaxed);
+            let snapshot = state.readers.with_reader(|conn| {
+                let roots = list_roots(conn).map_err(|e| e.to_string())?;
+                let total = total_images(conn).map_err(|e| e.to_string())?;
+                let favs = favorite_count(conn).map_err(|e| e.to_string())?;
+                Ok(StatusSnapshot {
+                    version,
+                    roots,
+                    total_images: total,
+                    favorite_count: favs,
+                })
+            })?;
+            if let Ok(mut guard) = state.status_cache.lock() {
+                let replace = guard
+                    .as_ref()
+                    .map(|existing| existing.version <= snapshot.version)
+                    .unwrap_or(true);
+                if replace {
+                    *guard = Some(snapshot.clone());
+                }
+            }
+            snapshot
+        }
+    };
     let scan = state
         .scan
         .status
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    let total = total_images(&conn).map_err(|e| e.to_string())?;
-    let favs = favorite_count(&conn).map_err(|e| e.to_string())?;
     Ok(LibraryStatus {
-        roots,
+        roots: snapshot.roots,
         scan,
-        total_images: total,
-        favorite_count: favs,
+        total_images: snapshot.total_images,
+        favorite_count: snapshot.favorite_count,
         parser_version: meirai_lens_engine::metadata::PARSER_VERSION,
         scan_seq: state.scan.completed_seq.load(Ordering::SeqCst),
         db_path: state.db_path.to_string_lossy().to_string(),
         cache_dir: state.cache_dir.to_string_lossy().to_string(),
     })
+}
+
+#[tauri::command]
+fn read_pool_stats_cmd(state: State<'_, AppState>) -> ReadPoolStats {
+    ReadPoolStats {
+        opened: state.readers.opened(),
+        checkouts: state.readers.checkouts(),
+        idle: state.readers.idle_len(),
+        status_recomputes: state.status_recomputes.load(Ordering::Relaxed),
+    }
 }
 
 #[tauri::command]
@@ -675,14 +884,16 @@ async fn add_root(state: State<'_, AppState>, path: String) -> Result<RootInfo, 
     .await
     .map_err(|e| e.to_string())??;
 
+    state.bump_library_version();
     trigger_scan(
         state.db_path.clone(),
         state.thumbs.clone(),
         state.scan.clone(),
     );
 
-    let conn = open_reader(&state.db_path).map_err(|e| e.to_string())?;
-    let roots = list_roots(&conn).map_err(|e| e.to_string())?;
+    let roots = state
+        .readers
+        .with_reader(|conn| list_roots(conn).map_err(|e| e.to_string()))?;
     roots
         .into_iter()
         .find(|r| r.id == root_id)
@@ -697,15 +908,16 @@ fn startup_ready(state: State<'_, AppState>) -> bool {
     let no_autoscan = std::env::var("MEIRAI_LENS_NO_AUTOSCAN").ok().as_deref() == Some("1");
     let mut started_scan = false;
     if !no_autoscan && !state.scan.running.load(Ordering::SeqCst) {
-        if let Ok(conn) = open_reader(&state.db_path) {
-            if let Ok(roots) = list_roots(&conn) {
-                if !roots.is_empty() {
-                    started_scan = trigger_scan(
-                        state.db_path.clone(),
-                        state.thumbs.clone(),
-                        state.scan.clone(),
-                    );
-                }
+        if let Ok(roots) = state
+            .readers
+            .with_reader(|conn| list_roots(conn).map_err(|e| e.to_string()))
+        {
+            if !roots.is_empty() {
+                started_scan = trigger_scan(
+                    state.db_path.clone(),
+                    state.thumbs.clone(),
+                    state.scan.clone(),
+                );
             }
         }
     }
@@ -745,38 +957,43 @@ async fn remove_root_cmd(state: State<'_, AppState>, id: i64) -> Result<RemovedR
         .await
         .map_err(|e| e.to_string())??;
 
+    state.bump_library_version();
     // Drop queued/backoff jobs for the removed images and forget their viewport
     // protection. In-flight workers cancel and discard any cache output.
     let removed_set: HashSet<i64> = removed_ids.into_iter().collect();
     state.thumbs.drop_images(&removed_set);
 
     // If the last folder was removed, reflect the empty library in status.
-    if let Ok(conn) = open_reader(&state.db_path) {
-        if list_roots(&conn)
+    if let Ok(true) = state.readers.with_reader(|conn| {
+        list_roots(conn)
             .map(|roots| roots.is_empty())
-            .unwrap_or(false)
-        {
-            update_status(&state.scan, |s| {
-                s.phase = "idle".into();
-                s.message = "No folders yet".into();
-                s.roots_total = 0;
-                s.thumbs_done = 0;
-                s.thumbs_total = 0;
-            });
-        }
+            .map_err(|e| e.to_string())
+    }) {
+        update_status(&state.scan, |s| {
+            s.phase = "idle".into();
+            s.message = "No folders yet".into();
+            s.roots_total = 0;
+            s.thumbs_done = 0;
+            s.thumbs_total = 0;
+        });
     }
 
     // Reclaim orphaned thumbnail/preview cache files in the background after
     // cancelled in-flight renders (if any) have finished writing/cleanup.
     let cleanup_db = state.db_path.clone();
     let cleanup_thumbs = state.thumbs.clone();
+    let cleanup_scan = state.scan.clone();
     let cleanup_ids = removed_set;
     if !cleanup_ids.is_empty() {
         let _ = std::thread::Builder::new()
             .name("afb-cache-clean".into())
             .spawn(move || {
                 cleanup_thumbs.wait_images_done(&cleanup_ids, Duration::from_secs(15));
-                if let Err(err) = prune_cache_with_catalog(&cleanup_db, &cleanup_thumbs) {
+                if let Err(err) =
+                    cleanup_scan
+                        .maintenance
+                        .prune_if_due(&cleanup_db, &cleanup_thumbs, true)
+                {
                     eprintln!("MeirAI Lens: cache prune after folder removal failed: {err}");
                 }
             });
@@ -789,10 +1006,11 @@ async fn search_images(
     state: State<'_, AppState>,
     request: SearchRequest,
 ) -> Result<SearchResponse, String> {
-    let db_path = state.db_path.clone();
+    let readers = state.readers.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<SearchResponse, String> {
-        let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        engine_search_images(&conn, &request).map_err(|e: SearchError| e.message)
+        readers.with_reader(|conn| {
+            engine_search_images(conn, &request).map_err(|e: SearchError| e.message)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -803,10 +1021,9 @@ async fn get_image_detail_cmd(
     state: State<'_, AppState>,
     id: i64,
 ) -> Result<Option<ImageDetail>, String> {
-    let db_path = state.db_path.clone();
+    let readers = state.readers.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<Option<ImageDetail>, String> {
-        let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        get_image_detail(&conn, id).map_err(|e| e.message)
+        readers.with_reader(|conn| get_image_detail(conn, id).map_err(|e| e.message))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -814,10 +1031,9 @@ async fn get_image_detail_cmd(
 
 #[tauri::command]
 async fn raw_metadata(state: State<'_, AppState>, id: i64) -> Result<RawMetadataResponse, String> {
-    let db_path = state.db_path.clone();
+    let readers = state.readers.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<RawMetadataResponse, String> {
-        let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        read_raw_metadata(&conn, id).map_err(|e| e.message)
+        readers.with_reader(|conn| read_raw_metadata(conn, id).map_err(|e| e.message))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -830,12 +1046,16 @@ async fn set_favorite_cmd(
     favorite: bool,
 ) -> Result<bool, String> {
     let db_path = state.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+    let ok = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
         let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
         set_favorite(&conn, id, favorite).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if ok {
+        state.bump_library_version();
+    }
+    Ok(ok)
 }
 
 /// Frontend reports the currently visible gallery image IDs so LRU cache
@@ -847,15 +1067,16 @@ fn set_visible_images(state: State<'_, AppState>, ids: Vec<i64>) {
 
 #[tauri::command]
 async fn ensure_thumbnail(state: State<'_, AppState>, id: i64) -> Result<String, String> {
-    let db_path = state.db_path.clone();
+    let readers = state.readers.clone();
     let thumbs = state.thumbs.clone();
     let ui_io_busy = state.ui_io_busy.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let _busy = UiIoBusyGuard::new(ui_io_busy);
-        let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        let (src, size, mtime, state) = image_source_with_state(&conn, id)
-            .map_err(|e| e.message)?
-            .ok_or_else(|| "Image not found".to_string())?;
+        let (src, size, mtime, state) = readers.with_reader(|conn| {
+            image_source_with_state(conn, id)
+                .map_err(|e| e.message)?
+                .ok_or_else(|| "Image not found".to_string())
+        })?;
         if state == "error" {
             return Err("Image metadata could not be read; thumbnail skipped".into());
         }
@@ -868,15 +1089,16 @@ async fn ensure_thumbnail(state: State<'_, AppState>, id: i64) -> Result<String,
 
 #[tauri::command]
 async fn ensure_preview(state: State<'_, AppState>, id: i64) -> Result<String, String> {
-    let db_path = state.db_path.clone();
+    let readers = state.readers.clone();
     let thumbs = state.thumbs.clone();
     let ui_io_busy = state.ui_io_busy.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let _busy = UiIoBusyGuard::new(ui_io_busy);
-        let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        let (src, size, mtime, state) = image_source_with_state(&conn, id)
-            .map_err(|e| e.message)?
-            .ok_or_else(|| "Image not found".to_string())?;
+        let (src, size, mtime, state) = readers.with_reader(|conn| {
+            image_source_with_state(conn, id)
+                .map_err(|e| e.message)?
+                .ok_or_else(|| "Image not found".to_string())
+        })?;
         if state == "error" {
             return Err("Image metadata could not be read; preview skipped".into());
         }
@@ -887,11 +1109,13 @@ async fn ensure_preview(state: State<'_, AppState>, id: i64) -> Result<String, S
     .map_err(|e| e.to_string())?
 }
 
-fn resolve_source(id: i64, db_path: &Path) -> Result<PathBuf, String> {
-    let conn = open_reader(db_path).map_err(|e| e.to_string())?;
-    let (src, _, _) = image_source(&conn, id)
-        .map_err(|e| e.message)?
-        .ok_or_else(|| "Image not found".to_string())?;
+fn resolve_source(id: i64, readers: &ReadPool) -> Result<PathBuf, String> {
+    let src = readers.with_reader(|conn| {
+        let (src, _, _) = image_source(conn, id)
+            .map_err(|e| e.message)?
+            .ok_or_else(|| "Image not found".to_string())?;
+        Ok(src)
+    })?;
     if !src.is_file() {
         return Err("Original file is offline or missing".into());
     }
@@ -900,8 +1124,8 @@ fn resolve_source(id: i64, db_path: &Path) -> Result<PathBuf, String> {
 
 #[tauri::command]
 async fn open_image(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let db_path = state.db_path.clone();
-    let path = tauri::async_runtime::spawn_blocking(move || resolve_source(id, &db_path))
+    let readers = state.readers.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || resolve_source(id, &readers))
         .await
         .map_err(|e| e.to_string())??;
     platform::open_path(&path)
@@ -909,8 +1133,8 @@ async fn open_image(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 
 #[tauri::command]
 async fn reveal_image(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let db_path = state.db_path.clone();
-    let path = tauri::async_runtime::spawn_blocking(move || resolve_source(id, &db_path))
+    let readers = state.readers.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || resolve_source(id, &readers))
         .await
         .map_err(|e| e.to_string())??;
     platform::reveal_path(&path)
@@ -918,8 +1142,9 @@ async fn reveal_image(state: State<'_, AppState>, id: i64) -> Result<(), String>
 
 #[tauri::command]
 fn list_filters(state: State<'_, AppState>) -> Result<Vec<SavedFilter>, String> {
-    let conn = open_reader(&state.db_path).map_err(|e| e.to_string())?;
-    list_saved_filters(&conn).map_err(|e| e.to_string())
+    state
+        .readers
+        .with_reader(|conn| list_saved_filters(conn).map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
@@ -940,8 +1165,9 @@ async fn save_filter_cmd(
 
 #[tauri::command]
 fn list_folder_tree_cmd(state: State<'_, AppState>) -> Result<Vec<RootFolderTree>, String> {
-    let conn = open_reader(&state.db_path).map_err(|e| e.to_string())?;
-    list_folder_tree(&conn).map_err(|e| e.to_string())
+    state
+        .readers
+        .with_reader(|conn| list_folder_tree(conn).map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
@@ -958,13 +1184,14 @@ async fn hide_folder_cmd(
         })
         .await
         .map_err(|e| e.to_string())??;
+    state.bump_library_version();
     // Cancel queued/backoff jobs for newly hidden images, but keep cached
     // thumbnail/preview files so unhide is instant.
-    if let Ok(conn) = open_reader(&state.db_path) {
-        if let Ok(ids) = image_ids_for_folder(&conn, root_id, &change.rel_path, true) {
-            let ids: HashSet<i64> = ids.into_iter().collect();
-            state.thumbs.drop_images(&ids);
-        }
+    if let Ok(ids) = state.readers.with_reader(|conn| {
+        image_ids_for_folder(conn, root_id, &change.rel_path, true).map_err(|e| e.to_string())
+    }) {
+        let ids: HashSet<i64> = ids.into_iter().collect();
+        state.thumbs.drop_images(&ids);
     }
     Ok(change)
 }
@@ -976,23 +1203,28 @@ async fn unhide_folder_cmd(
     rel_path: String,
 ) -> Result<FolderVisibilityChange, String> {
     let db_path = state.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<FolderVisibilityChange, String> {
-        let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
-        unhide_folder(&conn, root_id, &rel_path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let result =
+        tauri::async_runtime::spawn_blocking(move || -> Result<FolderVisibilityChange, String> {
+            let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
+            unhide_folder(&conn, root_id, &rel_path).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    state.bump_library_version();
+    Ok(result)
 }
 
 #[tauri::command]
 async fn unhide_all_folders_cmd(state: State<'_, AppState>) -> Result<u64, String> {
     let db_path = state.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+    let restored = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
         let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
         unhide_all_folders(&conn).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    state.bump_library_version();
+    Ok(restored)
 }
 
 #[tauri::command]
@@ -1023,10 +1255,9 @@ async fn delete_filter_cmd(state: State<'_, AppState>, id: i64) -> Result<(), St
 
 #[tauri::command]
 async fn get_settings_cmd(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let db_path = state.db_path.clone();
+    let readers = state.readers.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<AppSettings, String> {
-        let conn = open_reader(&db_path).map_err(|e| e.to_string())?;
-        Ok(load_settings(&conn))
+        Ok(readers.with_reader(|conn| Ok(load_settings(conn)))?)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1238,9 +1469,12 @@ pub fn run() {
                 running: AtomicBool::new(false),
                 pending: AtomicBool::new(false),
                 completed_seq: AtomicU64::new(0),
+                library_version: AtomicU64::new(0),
                 lifecycle: Mutex::new(()),
                 removing: AtomicBool::new(false),
+                maintenance: CacheMaintenance::new(CACHE_PRUNE_INTERVAL),
             });
+            let readers = Arc::new(ReadPool::new(db_path.clone(), 4));
             let ui_ready = Arc::new(AtomicBool::new(false));
             let ui_io_busy = Arc::new(AtomicUsize::new(0));
             let state = AppState {
@@ -1248,6 +1482,9 @@ pub fn run() {
                 cache_dir,
                 thumbs: thumbs.clone(),
                 scan: scan.clone(),
+                readers: readers.clone(),
+                status_cache: Mutex::new(None),
+                status_recomputes: AtomicU64::new(0),
                 ui_ready: ui_ready.clone(),
                 ui_io_busy: ui_io_busy.clone(),
             };
@@ -1284,10 +1521,13 @@ pub fn run() {
                     let db_path = db_path.clone();
                     let thumbs = thumbs.clone();
                     let scan = scan.clone();
+                    let readers = readers.clone();
                     std::thread::Builder::new()
                         .name("afb-thumb-resume".into())
                         .spawn(move || {
-                            if let Err(err) = resume_background_queue(&db_path, &thumbs, &scan) {
+                            if let Err(err) =
+                                resume_background_queue(&db_path, &thumbs, &scan, &readers)
+                            {
                                 eprintln!("MeirAI Lens: thumbnail queue resume failed: {err}");
                             }
                         })
@@ -1305,6 +1545,7 @@ pub fn run() {
             let watch_db = db_path.clone();
             let watch_thumbs = thumbs.clone();
             let watch_scan = scan.clone();
+            let watch_readers = readers.clone();
             let watch_ready = ui_ready.clone();
             let watch_busy = ui_io_busy.clone();
             std::thread::Builder::new()
@@ -1314,6 +1555,7 @@ pub fn run() {
                         &watch_db,
                         &watch_thumbs,
                         &watch_scan,
+                        &watch_readers,
                         &watch_ready,
                         &watch_busy,
                     ) {
@@ -1325,6 +1567,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             library_status,
+            read_pool_stats_cmd,
             add_root,
             startup_ready,
             rescan,
@@ -1399,5 +1642,51 @@ mod tests {
         std::fs::create_dir_all(&legacy).unwrap();
         assert!(!migrate_legacy_app_data(&new_dir, &legacy).unwrap());
         assert!(!new_dir.join("catalog.sqlite").exists());
+    }
+
+    #[test]
+    fn read_pool_lazily_opens_and_reuses_connections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("catalog.sqlite");
+        {
+            let _conn = open_catalog(&db).unwrap();
+        }
+        let pool = ReadPool::new(db, 2);
+        let total = pool
+            .with_reader(|conn| total_images(conn).map_err(|e| e.to_string()))
+            .unwrap();
+        assert_eq!(total, 0);
+        let total2 = pool
+            .with_reader(|conn| total_images(conn).map_err(|e| e.to_string()))
+            .unwrap();
+        assert_eq!(total2, 0);
+        assert_eq!(pool.opened(), 1, "second checkout should reuse connection");
+        assert_eq!(pool.checkouts(), 2);
+    }
+
+    #[test]
+    fn cache_maintenance_skips_until_due_and_marks_after_force() {
+        let maint = CacheMaintenance::new(Duration::from_secs(300));
+        let start = Instant::now();
+        assert!(maint.due(start));
+        maint.mark_pruned(start);
+        assert!(!maint.due(start + Duration::from_secs(10)));
+        assert!(!maint.due(start + Duration::from_secs(299)));
+        assert!(maint.due(start + Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn watcher_wait_timeout_blocks_until_sync_or_debounce_deadline() {
+        let start = Instant::now();
+        assert_eq!(
+            watcher_wait_timeout(start, None, None),
+            Duration::from_millis(1)
+        );
+        let timeout = watcher_wait_timeout(start, Some(start), None);
+        assert_eq!(timeout, WATCH_ROOT_SYNC_INTERVAL);
+        // A near debounce deadline wins over the 2 s root-sync wait.
+        let deadline = start + Duration::from_millis(250);
+        let timeout = watcher_wait_timeout(start, Some(start), Some(deadline));
+        assert_eq!(timeout, Duration::from_millis(250));
     }
 }

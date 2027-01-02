@@ -409,6 +409,21 @@ def main():
         6,
     )
     check(True, "changing card density in Settings applies and auto-saves to the catalog")
+    check(
+        c.eval("document.querySelectorAll('.scan-profile-btn').length") == 3,
+        "Settings Appearance shows Auto / Fast SSD / Spinning HDD scan profiles",
+    )
+    c.eval("document.querySelector('.scan-profile-btn[aria-label=\"Scan profile Spinning HDD\"]').click(); true")
+    c.wait_for(
+        "window.__TAURI_INTERNALS__.invoke('get_settings_cmd').then(s => s.scanProfile === 'hdd')",
+        6,
+    )
+    c.eval("document.querySelector('.scan-profile-btn[aria-label=\"Scan profile Auto\"]').click(); true")
+    c.wait_for(
+        "window.__TAURI_INTERNALS__.invoke('get_settings_cmd').then(s => s.scanProfile === 'auto')",
+        6,
+    )
+    check(True, "scan profile selection auto-saves and restores Auto")
     c.eval("[...document.querySelectorAll('.settings-tab')].find(b => b.textContent.trim() === 'Folders').click(); true")
     c.wait_for("document.querySelector('.settings-root') && document.querySelector('.settings-root-remove')", 5)
     check(

@@ -4,6 +4,8 @@
 //! the SQLite catalog, search, and thumbnail generation can all be tested and
 //! benchmarked headlessly.
 
+pub use rusqlite;
+
 pub mod db;
 pub mod generator;
 pub mod index;

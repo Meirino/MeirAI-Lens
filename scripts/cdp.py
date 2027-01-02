@@ -21,11 +21,27 @@ import websocket
 
 
 class CDP:
-    def __init__(self, port: int = 9222):
-        pages = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
-        page = next(p for p in pages if p.get("type") == "page")
-        self.ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=30, suppress_origin=True)
-        self._id = 0
+    def __init__(self, port: int = 9222, connect_timeout: float = 30.0):
+        deadline = time.time() + connect_timeout
+        last_error = None
+        while True:
+            try:
+                pages = json.load(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=3)
+                )
+                page = next((p for p in pages if p.get("type") == "page"), None)
+                if page is None:
+                    raise RuntimeError(f"No page target on CDP port {port}")
+                self.ws = websocket.create_connection(
+                    page["webSocketDebuggerUrl"], timeout=30, suppress_origin=True
+                )
+                self._id = 0
+                return
+            except Exception as exc:  # WebView2/devtools can take several seconds on CI
+                last_error = exc
+                if time.time() >= deadline:
+                    raise last_error
+                time.sleep(0.25)
 
     def send(self, method: str, params=None):
         self._id += 1

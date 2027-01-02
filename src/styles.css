@@ -2988,6 +2988,39 @@ button.meta-value.is-link.is-clamped {
   background: linear-gradient(135deg, var(--surface-3) 0 50%, var(--interactive) 50% 100%);
 }
 
+.scan-profile-options {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.scan-profile-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.scan-profile-btn:hover {
+  color: var(--text);
+}
+
+.scan-profile-btn.is-active {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
 .theme-picker {
   display: grid;
   gap: 12px;

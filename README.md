@@ -2,7 +2,9 @@
 
 A fast, local-first, **read-only** desktop browser for AI-generated images. It recursively indexes multiple folders, reads generation metadata straight from each file, and lets you search prompts and structured fields without uploading anything or modifying your images.
 
-This repository contains **MeirAI Lens v0.6.7** (Milestone 5 complete — Settings, themes & folder visibility): Phase 0 and Phase 1 complete plus live folder removal, Settings, 14 explicit themes, hidden-subfolder management, spoiler blur, schema v4 filtering and the real-data benchmark harness, packaged as a Windows desktop app with a Rust engine and a Tauri 2 + React UI.
+This repository contains **MeirAI Lens v0.7.4** (Milestone 6 Phase 1 — performance wins): Milestone 5 complete plus HDD-aware scanning, cached library status with pooled SQLite readers, idle watcher efficiency and conditional prune/mtime throttling. Phase 0, Phase 1, live folder removal, Settings, 14 explicit themes, hidden-subfolder management, spoiler blur and schema v4 filtering are all included in a packaged Windows desktop app with a Rust engine and a Tauri 2 + React UI.
+
+![v0.7.4 performance infographic](docs/assets/performance-v0.7.4.png)
 
 - **Benchmarks** run read-only against real local libraries: `C:\Users\JJMei\ComfyUI\output` (1,325 supported images, 2.07 GB, fast SSD) and `J:\Imagenes\AI Slop` (22,491 supported images, 42.34 GB, cold HDD). No synthetic catalogs are used for benchmark measurements.
 - **Committed screenshots and UI smoke tests** use a safe synthetic demo library (`demo/images/`, 21 procedural illustrations with realistic metadata). No real collection images or screenshots are published in this repository.
@@ -30,6 +32,7 @@ More screenshots: [collapsed navigation rail](docs/assets/ui-gallery-rail.png) �
 - **Schema v4 visibility model (M5-03/M5-04):** hidden-folder rules (`hidden_folders`, recursive root-relative subfolders, nested-rule safe) and per-image `spoiled` flags; hide/unhide updates image visibility in one transaction without FTS or file I/O, while scans inherit hidden state for new files. Hidden images stay indexed/metadata/favorites/cache preserved but are excluded from gallery/search/Favorites/counts and background thumbnail jobs. A covering `(root_id, missing, folder, hidden)` index makes Settings folder-tree fetch ms-scale.
 - **Settings → Folders subfolder management (M5-05):** lazily fetched root/subfolder tree with visible/hidden counts, filter, expand/collapse, inherited-hidden state, eye toggles, refresh, and **Show all** reset. Hiding cancels queued thumbnail jobs (cached files stay), updates gallery/search/Favorites/counts live, and unhide restores without rescan; root Add/Remove/Rescan are in the same section.
 - **Spoiler blur (M5-06):** EyeOff button on each card toggles persisted `spoiled`; blurred gallery thumbnails, detail preview and quick look show a temporary session reveal (click or Reveal spoiler) without clearing the flag. CSS-only blur does not change thumbnails or cache keys.
+- **Phase 1 performance (M6-01/02/04/06, v0.7.4):** typed Auto/Fast SSD/Spinning HDD scan profile with Windows seek-penalty detection (HDD auto uses 1 reader; real cold HDD scan 642.96 s → 411.38 s with more files scanned); 4-connection reader pool + catalog-version-cached `library_status` (idle 10 s probe: 0 new connections, 0 status recomputes) with 700 ms scanning / 1500 ms idle polling; watcher blocks until sync/debounce (10 → 0.5 wakeups/s); unchanged scans skip full prune inside 300 s and recent cache hits (<60 s) skip write-mtime touches.
 - **Reference-style virtualized masonry cards** with a persistent action strip (favorite, spoiler, reveal in Explorer, quick look, open in default app), deterministic card heights, roving keyboard focus, and S/M/L density.
 - **Detail overlay** with a computed 1600px preview, prompt headline, Copy prompt, View raw (re-read from the original file), copyable metadata rows, clickable filter values, and prev/next navigation.
 - **Quick look** image-only overlay with prefetched neighbours.
@@ -93,11 +96,11 @@ The catalog and thumbnail cache are stored outside image folders. Nothing inside
 
 ### Built executable
 
-`npx.cmd tauri build` produces (v0.6.7):
+`npx.cmd tauri build` produces (v0.7.4):
 
 - `target\release\meirai-lens.exe` — release executable
-- `target\release\bundle\msi\MeirAI Lens_0.6.7_x64_en-US.msi` — MSI installer
-- `target\release\bundle\nsis\MeirAI Lens_0.6.7_x64-setup.exe` — NSIS installer
+- `target\release\bundle\msi\MeirAI Lens_0.7.4_x64_en-US.msi` — MSI installer
+- `target\release\bundle\nsis\MeirAI Lens_0.7.4_x64-setup.exe` — NSIS installer
 
 See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evidence and measured benchmark results.
 
@@ -110,9 +113,10 @@ See [docs/phase-0-report.md](docs/phase-0-report.md) for the verified launch evi
 | `npx.cmd tauri build --no-bundle` | Build the release executable at `target\release\meirai-lens.exe`. |
 | `npx.cmd tauri build` | Build the release executable and Windows installers (NSIS/MSI). |
 | `npx.cmd tauri build --debug --no-bundle` | Build the debug executable at `target\debug\meirai-lens.exe`. |
-| `cargo test --workspace` | 73 tests: 26 engine unit (generator search/filter/index-plan, watcher debounce/overflow/filtering, prune protection, queue drop/cancel), 2 adapter-fixture, 3 catalog/FTS-migration/typed-settings tests, 4 folder-visibility/folder-tree/spoiler/v3→v4-migration tests, 7 generator-metadata container fixtures, 11 generator-origin classifier tests, 3 schema-migration/backfill tests, 3 parallel-scan/parser-backfill tests, 7 thumbnail-queue/backoff/startup-resume tests, 2 cache-budget/orphan-cleanup tests, 2 real-filesystem watcher tests, 1 root-removal/FTS-cleanup test, and 2 legacy app-data migration tests; plus app compile checks. |
+| `cargo test --workspace` | 78 tests: 28 engine unit (including scan-profile resolver), 5 Tauri app tests (legacy migration, reader-pool reuse, cache-maintenance interval, watcher timeout), 2 adapter-fixture, 3 catalog/FTS-migration/typed-settings tests, 4 folder-visibility/folder-tree/spoiler/v3→v4-migration tests, 7 generator-metadata container fixtures, 11 generator-origin classifier tests, 3 schema-migration/backfill tests, 3 parallel-scan/parser-backfill tests, 7 thumbnail-queue/backoff/startup-resume tests (incl. mtime throttle), 2 cache-budget/orphan-cleanup tests, 2 real-filesystem watcher tests, 1 root-removal/FTS-cleanup test; plus app compile checks. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- seed-app --root <dir> --data-dir <dir> --workers 12` | Read-only scan of a real folder into a catalog + thumbnail cache. |
 | `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- queue-build --db <catalog.sqlite> --cache <dir> --workers 1` | Measure startup thumbnail-queue rebuild time for an existing catalog (fresh vs cached). |
+| `cargo run --release -p meirai-lens-engine --bin meirai-lens-bench -- probe-storage --path <dir>` | Probe Windows seek-penalty (HDD vs SSD) and resolved scan worker counts. |
 
 ### Phase 0 real-data benchmarks
 
@@ -143,7 +147,7 @@ cargo build --release -p meirai-lens-engine --bin meirai-lens-bench
 python scripts\make_demo_images.py
 npx.cmd tauri build --debug --no-bundle
 
-# --- Library smoke (44 checks, screenshots written to docs\assets) ---
+# --- Library smoke (46 checks, screenshots written to docs\assets) ---
 Remove-Item -Recurse -Force bench-out\demo-smoke-data -ErrorAction SilentlyContinue
 .\target\release\meirai-lens-bench.exe seed-app --root "$PWD\demo\images" --data-dir bench-out\demo-smoke-data --workers 6
 $env:MEIRAI_LENS_DATA_DIR = "$PWD\bench-out\demo-smoke-data"

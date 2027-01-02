@@ -15,6 +15,7 @@ import type { AppSettings, LibraryStatus, RootFolderTree, RootInfo } from "../ty
 import { basename } from "../lib/format";
 import {
   CARD_DENSITY_OPTIONS,
+  SCAN_PROFILE_OPTIONS,
   THEME_FAMILIES,
   THEME_LABELS,
 } from "../lib/preferences";
@@ -332,6 +333,39 @@ export function SettingsDialog({
                           aria-pressed={preferences.cardDensity === option.key}
                           title={`${option.title} — ${option.description}`}
                           onClick={() => onChange({ cardDensity: option.key })}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="settings-divider" />
+
+                  <div className="settings-row">
+                    <div className="settings-row-copy">
+                      <div className="settings-row-title">Folder scan profile</div>
+                      <div className="settings-row-desc">
+                        Auto detects spinning HDDs (single reader avoids seek thrash) and
+                        keeps parallel scans for SSDs. Applied on the next scan.
+                      </div>
+                    </div>
+                    <div
+                      className="scan-profile-options"
+                      role="group"
+                      aria-label="Folder scan profile"
+                    >
+                      {SCAN_PROFILE_OPTIONS.map((option) => (
+                        <button
+                          key={option.key}
+                          type="button"
+                          className={`scan-profile-btn${
+                            preferences.scanProfile === option.key ? " is-active" : ""
+                          }`}
+                          aria-label={`Scan profile ${option.label}`}
+                          aria-pressed={preferences.scanProfile === option.key}
+                          title={`${option.label} — ${option.description}`}
+                          onClick={() => onChange({ scanProfile: option.key })}
                         >
                           {option.label}
                         </button>
