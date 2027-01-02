@@ -3,6 +3,31 @@
 All notable changes to MeirAI Lens are documented here. Releases follow the
 `0.<GitHub milestone number>.<completed issues on that milestone>` scheme.
 
+## Unreleased
+
+### Added
+
+- **Settings menu shell and typed preferences (M5-01):** open Settings from the
+  sidebar gear button or `Ctrl+,`. The dialog has Appearance (theme preference
+  and card density), Folders (Add/Rescan/Remove plus root list), and About
+  (version, indexed/favorite counts, catalog/cache paths), with focus trapping,
+  Escape/backdrop close, and immediate auto-save.
+- Typed `AppSettings` preferences now include `theme` with validated theme IDs
+  and are saved atomically through `save_settings_cmd`; arbitrary key/value
+  writes from the UI were replaced with the typed API.
+- Preferences are mirrored in a versioned local-storage snapshot read before
+  first paint; legacy `meirai-lens.density` and `meirai-lens.sidebarExpanded`
+  keys migrate automatically to the typed store and catalog `settings` table.
+
+### Verification
+
+- `cargo test --workspace`: 69 tests passed (new typed-settings validation and
+  round-trip test).
+- `npm.cmd run build`: passed.
+- `scripts/ui_smoke.py`: 41 checks passed against the release executable,
+  including Settings open/close, auto-save, Folders root actions, About, and
+  `Ctrl+,` persistence; legacy localStorage migration verified with a CDP probe.
+
 ## v0.2.15 — 2026-12-30
 
 ### Added

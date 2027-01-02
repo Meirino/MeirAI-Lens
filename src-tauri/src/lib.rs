@@ -7,7 +7,7 @@
 use meirai_lens_engine::db::{
     self, add_root as db_add_root, favorite_count, image_ids_for_root, list_roots,
     list_saved_filters, load_settings, open_catalog, open_reader, remove_root, save_filter,
-    set_favorite, set_root_online, store_setting, total_images,
+    set_favorite, set_root_online, store_settings, total_images,
 };
 use meirai_lens_engine::index::{
     backfill_stale_metadata, enqueue_background_thumbs, get_image_detail, image_source,
@@ -959,15 +959,14 @@ async fn get_settings_cmd(state: State<'_, AppState>) -> Result<AppSettings, Str
 }
 
 #[tauri::command]
-async fn save_setting_cmd(
+async fn save_settings_cmd(
     state: State<'_, AppState>,
-    key: String,
-    value: String,
-) -> Result<(), String> {
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
     let db_path = state.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<AppSettings, String> {
         let conn = open_catalog(&db_path).map_err(|e| e.to_string())?;
-        store_setting(&conn, &key, &value).map_err(|e| e.to_string())
+        store_settings(&conn, &settings).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1269,7 +1268,7 @@ pub fn run() {
             save_filter_cmd,
             delete_filter_cmd,
             get_settings_cmd,
-            save_setting_cmd,
+            save_settings_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MeirAI Lens");

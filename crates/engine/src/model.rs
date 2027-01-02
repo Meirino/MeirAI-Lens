@@ -168,13 +168,14 @@ pub struct SavedFilter {
     pub position: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub sidebar_expanded: bool,
     pub card_density: String,
     pub card_captions: Vec<String>,
     pub language: String,
+    pub theme: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

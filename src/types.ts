@@ -129,3 +129,28 @@ export interface SavedFilter {
 
 export type CardDensity = "small" | "medium" | "large";
 export type ViewMode = "all" | "favorites";
+
+export type ThemeId =
+  | "catppuccin-latte"
+  | "catppuccin-mocha"
+  | "solarized-light"
+  | "solarized-dark"
+  | "rose-pine-dawn"
+  | "rose-pine-main"
+  | "gruvbox-light"
+  | "gruvbox-dark"
+  | "tokyo-night-day"
+  | "tokyo-night-night"
+  | "github-light"
+  | "github-dark"
+  | "nord-snow-storm"
+  | "nord-polar-night";
+
+/** Typed preferences mirrored in the catalog `settings` table. */
+export interface AppSettings {
+  sidebarExpanded: boolean;
+  cardDensity: CardDensity;
+  cardCaptions: string[];
+  language: string;
+  theme: ThemeId;
+}

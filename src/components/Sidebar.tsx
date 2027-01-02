@@ -5,6 +5,7 @@ import {
   Images,
   Lock,
   RefreshCw,
+  Settings,
   Trash2,
   X,
 } from "lucide-react";
@@ -27,6 +28,7 @@ interface Props {
   onAddFolder: () => void;
   onRemoveFolder: (root: RootInfo) => void;
   onRescan: () => void;
+  onOpenSettings: () => void;
   onExpand: () => void;
 }
 
@@ -45,6 +47,7 @@ export function Sidebar({
   onAddFolder,
   onRemoveFolder,
   onRescan,
+  onOpenSettings,
   onExpand,
 }: Props) {
   const scanning = !!status?.scan.running;
@@ -211,6 +214,19 @@ export function Sidebar({
             </div>
           </>
         )}
+      </div>
+
+      <div className="side-settings-wrap">
+        <button
+          type="button"
+          className="side-item side-settings-btn"
+          title="Settings (Ctrl+,)"
+          aria-label="Open settings"
+          onClick={onOpenSettings}
+        >
+          <Settings size={18} strokeWidth={1.7} />
+          {expanded && <span className="side-label">Settings</span>}
+        </button>
       </div>
 
       <div className="side-bottom" title="Images are never modified">

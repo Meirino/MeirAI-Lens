@@ -3,10 +3,10 @@
 
 use meirai_lens_engine::db::{
     add_root, favorite_count, list_saved_filters, load_settings, open_catalog, save_filter,
-    set_favorite, store_setting, total_images,
+    set_favorite, store_setting, store_settings, total_images, DEFAULT_THEME,
 };
 use meirai_lens_engine::index::{get_image_detail, scan_root};
-use meirai_lens_engine::model::SortKey;
+use meirai_lens_engine::model::{AppSettings, SortKey};
 use std::fs;
 use std::path::Path;
 
@@ -157,4 +157,57 @@ fn schema_v1_catalog_migrates_to_fts_prefix_index_without_losing_rows() {
         .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+#[test]
+fn typed_settings_round_trip_validate_and_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings.sqlite");
+    {
+        let conn = open_catalog(&db).unwrap();
+        let defaults = load_settings(&conn);
+        assert!(defaults.sidebar_expanded);
+        assert_eq!(defaults.card_density, "medium");
+        assert!(defaults.card_captions.is_empty());
+        assert_eq!(defaults.language, "en");
+        assert_eq!(defaults.theme, DEFAULT_THEME);
+
+        let wanted = AppSettings {
+            sidebar_expanded: false,
+            card_density: "large".into(),
+            card_captions: vec!["prompt".into(), "model".into()],
+            language: "es".into(),
+            theme: "nord-polar-night".into(),
+        };
+        assert_eq!(store_settings(&conn, &wanted).unwrap(), wanted);
+        assert_eq!(load_settings(&conn), wanted);
+
+        // Invalid/unknown typed values are normalized to safe defaults.
+        let messy = AppSettings {
+            sidebar_expanded: true,
+            card_density: "huge".into(),
+            card_captions: vec![" prompt ".into(), "".into(), "model".into()],
+            language: "".into(),
+            theme: "not-a-theme".into(),
+        };
+        let stored = store_settings(&conn, &messy).unwrap();
+        assert!(stored.sidebar_expanded);
+        assert_eq!(stored.card_density, "medium");
+        assert_eq!(
+            stored.card_captions,
+            vec!["prompt".to_string(), "model".to_string()]
+        );
+        assert_eq!(stored.language, "en");
+        assert_eq!(stored.theme, DEFAULT_THEME);
+        assert_eq!(load_settings(&conn), stored);
+    }
+    // Re-open the catalog: the typed settings persist across restarts.
+    let conn = open_catalog(&db).unwrap();
+    let loaded = load_settings(&conn);
+    assert_eq!(loaded.card_density, "medium");
+    assert_eq!(loaded.theme, DEFAULT_THEME);
+    assert_eq!(
+        loaded.card_captions,
+        vec!["prompt".to_string(), "model".to_string()]
+    );
 }

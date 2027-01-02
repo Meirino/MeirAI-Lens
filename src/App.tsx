@@ -12,7 +12,7 @@ import {
   pickFolder,
 } from "./api";
 import type {
-  CardDensity,
+  AppSettings,
   ImageCard as ImageCardType,
   LibraryStatus,
   RootInfo,
@@ -26,8 +26,18 @@ import {
   removeQueryToken,
   splitQueryTokens,
 } from "./lib/format";
+import {
+  applyThemePreference,
+  hasStoredPreferences,
+  isDefaultAppSettings,
+  normalizeAppSettings,
+  persistLocalPreferences,
+  readBootPreferences,
+  settingsEqual,
+} from "./lib/preferences";
 import { Sidebar } from "./components/Sidebar";
 import { RemoveRootDialog } from "./components/RemoveRootDialog";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { TopBar } from "./components/TopBar";
 import { Gallery } from "./components/Gallery";
 import { DetailOverlay } from "./components/DetailOverlay";
@@ -35,27 +45,6 @@ import { QuickLook } from "./components/QuickLook";
 import { BrandMark } from "./components/BrandMark";
 
 const PAGE_SIZE = 120;
-
-function readSidebarPreference(): boolean {
-  try {
-    const stored = localStorage.getItem("meirai-lens.sidebarExpanded");
-    if (stored === "true") return true;
-    if (stored === "false") return false;
-  } catch {
-    /* ignore storage errors */
-  }
-  return typeof window !== "undefined" ? window.innerWidth >= 1100 : true;
-}
-
-function readDensityPreference(): CardDensity {
-  try {
-    const stored = localStorage.getItem("meirai-lens.density");
-    if (stored === "small" || stored === "medium" || stored === "large") return stored;
-  } catch {
-    /* ignore */
-  }
-  return "medium";
-}
 
 function scanSummary(status: LibraryStatus | null): string {
   const scan = status?.scan;
@@ -74,8 +63,10 @@ function scanSummary(status: LibraryStatus | null): string {
 
 export default function App() {
   const [status, setStatus] = useState<LibraryStatus | null>(null);
-  const [sidebarExpanded, setSidebarExpanded] = useState(readSidebarPreference);
-  const [density, setDensity] = useState<CardDensity>(readDensityPreference);
+  const [preferences, setPreferences] = useState<AppSettings>(readBootPreferences);
+  const sidebarExpanded = preferences.sidebarExpanded;
+  const density = preferences.cardDensity;
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [view, setView] = useState<ViewMode>("all");
   const [queryInput, setQueryInput] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -132,8 +123,92 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+
   useEffect(() => {
     return () => window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  // -----------------------------------------------------------------------
+  // Typed preferences: local boot mirror + serialized backend auto-save
+  // -----------------------------------------------------------------------
+  const preferencesRef = useRef(preferences);
+  preferencesRef.current = preferences;
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueSettingsSave = useCallback((next: AppSettings) => {
+    saveQueueRef.current = saveQueueRef.current
+      .catch(() => {
+        /* earlier failure must not block later auto-saves */
+      })
+      .then(async () => {
+        await api.saveSettings(next);
+      })
+      .catch((e) => {
+        notifyRef.current(`Could not save settings: ${String(e)}`, "error");
+      });
+  }, []);
+
+  const persistPreferences = useCallback(
+    (nextSettings: AppSettings) => {
+      const next = normalizeAppSettings(nextSettings, preferencesRef.current.sidebarExpanded);
+      preferencesRef.current = next;
+      setPreferences(next);
+      persistLocalPreferences(next);
+      applyThemePreference(next.theme);
+      enqueueSettingsSave(next);
+    },
+    [enqueueSettingsSave],
+  );
+
+  const updatePreferences = useCallback(
+    (patch: Partial<AppSettings>) => {
+      persistPreferences({ ...preferencesRef.current, ...patch });
+    },
+    [persistPreferences],
+  );
+
+  // Reconcile the local boot mirror with the canonical catalog settings.
+  // Legacy local density/sidebar keys are migrated to the typed store; a
+  // cleared local mirror adopts non-default catalog settings.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const server = normalizeAppSettings(await api.getSettings(), true);
+        if (cancelled) return;
+        const local = preferencesRef.current;
+        if (hasStoredPreferences()) {
+          persistLocalPreferences(local);
+          if (!settingsEqual(server, local)) enqueueSettingsSave(local);
+        } else if (isDefaultAppSettings(server)) {
+          persistLocalPreferences(local);
+          enqueueSettingsSave(local);
+        } else {
+          preferencesRef.current = server;
+          setPreferences(server);
+          persistLocalPreferences(server);
+          applyThemePreference(server.theme);
+        }
+      } catch {
+        /* keep local mirror when backend is unavailable */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [enqueueSettingsSave]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   // -----------------------------------------------------------------------
@@ -195,22 +270,6 @@ export default function App() {
   useEffect(() => {
     void reloadFilters();
   }, [reloadFilters]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("meirai-lens.sidebarExpanded", String(sidebarExpanded));
-    } catch {
-      /* ignore */
-    }
-  }, [sidebarExpanded]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("meirai-lens.density", density);
-    } catch {
-      /* ignore */
-    }
-  }, [density]);
 
   // -----------------------------------------------------------------------
   // Query state + search loading
@@ -363,9 +422,6 @@ export default function App() {
   // -----------------------------------------------------------------------
   // Actions
   // -----------------------------------------------------------------------
-  const notifyRef = useRef(notify);
-  notifyRef.current = notify;
-
   const handleReveal = useCallback((id: number) => {
     api.revealImage(id).catch((e) => notifyRef.current(String(e), "error"));
   }, []);
@@ -612,7 +668,8 @@ export default function App() {
         onAddFolder={handleAddFolder}
         onRemoveFolder={handleRemoveFolderRequest}
         onRescan={handleRescan}
-        onExpand={() => setSidebarExpanded(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onExpand={() => updatePreferences({ sidebarExpanded: true })}
       />
       {sidebarExpanded && (
         <button
@@ -620,21 +677,23 @@ export default function App() {
           className="sidebar-scrim"
           aria-label="Close navigation"
           tabIndex={-1}
-          onClick={() => setSidebarExpanded(false)}
+          onClick={() => updatePreferences({ sidebarExpanded: false })}
         />
       )}
 
       <div className="main-column">
         <TopBar
           sidebarExpanded={sidebarExpanded}
-          onToggleSidebar={() => setSidebarExpanded((v) => !v)}
+          onToggleSidebar={() =>
+            updatePreferences({ sidebarExpanded: !preferencesRef.current.sidebarExpanded })
+          }
           query={queryInput}
           onQueryChange={setQueryInput}
           onSubmit={() => setAppliedQuery(queryInput.trim())}
           sort={sort}
           onSortChange={setSort}
           density={density}
-          onDensityChange={setDensity}
+          onDensityChange={(nextDensity) => updatePreferences({ cardDensity: nextDensity })}
           scanning={scanning}
           canRescan={roots.length > 0}
           onRescan={handleRescan}
@@ -820,6 +879,21 @@ export default function App() {
           onToggleFavorite={(card) => void toggleFavorite(card)}
           onReveal={handleReveal}
           onOpenExternal={handleOpenExternal}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsDialog
+          status={status}
+          preferences={preferences}
+          adding={adding}
+          removing={removing}
+          suspended={removingRoot != null}
+          onChange={updatePreferences}
+          onClose={() => setSettingsOpen(false)}
+          onAddFolder={() => void handleAddFolder()}
+          onRemoveFolder={handleRemoveFolderRequest}
+          onRescan={handleRescan}
         />
       )}
 

@@ -387,13 +387,68 @@ pub fn delete_saved_filter(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub const DEFAULT_THEME: &str = "catppuccin-mocha";
+
+/// Explicit theme IDs from the approved Milestone 5 reference chart.
+pub const THEME_IDS: &[&str] = &[
+    "catppuccin-latte",
+    "catppuccin-mocha",
+    "solarized-light",
+    "solarized-dark",
+    "rose-pine-dawn",
+    "rose-pine-main",
+    "gruvbox-light",
+    "gruvbox-dark",
+    "tokyo-night-day",
+    "tokyo-night-night",
+    "github-light",
+    "github-dark",
+    "nord-snow-storm",
+    "nord-polar-night",
+];
+
+pub fn is_valid_theme(theme: &str) -> bool {
+    THEME_IDS.contains(&theme)
+}
+
+/// Normalize/validate a typed settings record before it is persisted or
+/// returned to the UI. Unknown values fall back to safe defaults instead of
+/// propagating arbitrary preference data.
+pub fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    settings.card_density = match settings.card_density.trim() {
+        "small" | "medium" | "large" => settings.card_density.trim().to_string(),
+        _ => "medium".into(),
+    };
+    settings.card_captions = settings
+        .card_captions
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(16)
+        .collect();
+    let language = settings.language.trim();
+    settings.language = if language.is_empty() || language.len() > 16 {
+        "en".into()
+    } else {
+        language.to_string()
+    };
+    let theme = settings.theme.trim();
+    settings.theme = if is_valid_theme(theme) {
+        theme.to_string()
+    } else {
+        DEFAULT_THEME.into()
+    };
+    settings
+}
+
 pub fn load_settings(conn: &Connection) -> AppSettings {
-    let mut settings = AppSettings {
+    let mut settings = normalize_settings(AppSettings {
         sidebar_expanded: true,
         card_density: "medium".into(),
         card_captions: Vec::new(),
         language: "en".into(),
-    };
+        theme: DEFAULT_THEME.into(),
+    });
     if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
         if let Ok(rows) =
             stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -412,12 +467,42 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
                             .collect()
                     }
                     "language" => settings.language = value,
+                    "theme" => settings.theme = value,
                     _ => {}
                 }
             }
         }
     }
-    settings
+    normalize_settings(settings)
+}
+
+/// Persist a complete typed settings record atomically and return the
+/// normalized values that were stored.
+pub fn store_settings(conn: &Connection, settings: &AppSettings) -> rusqlite::Result<AppSettings> {
+    let normalized = normalize_settings(settings.clone());
+    let tx = conn.unchecked_transaction()?;
+    let rows: [(&str, String); 5] = [
+        (
+            "sidebar_expanded",
+            if normalized.sidebar_expanded {
+                "true".into()
+            } else {
+                "false".into()
+            },
+        ),
+        ("card_density", normalized.card_density.clone()),
+        ("card_captions", normalized.card_captions.join(",")),
+        ("language", normalized.language.clone()),
+        ("theme", normalized.theme.clone()),
+    ];
+    for (key, value) in rows {
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+    }
+    tx.commit()?;
+    Ok(normalized)
 }
 
 pub fn store_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {

@@ -339,7 +339,72 @@ def main():
     c.wait_for("document.querySelector('.search-input').value === '' && !document.querySelector('.filter-row')", 8)
     check(True, "Gallery nav clears the click-to-filter query")
 
-    # 11. Final gallery screenshot with expanded sidebar.
+    # 11. Settings menu: gear/Ctrl+,, auto-save, Folders root actions, About.
+    c.click(".side-settings-btn")
+    c.wait_for(
+        "document.querySelector('.settings-dialog') && document.querySelectorAll('.settings-tab').length === 3",
+        5,
+    )
+    check(
+        c.eval("document.querySelector('.settings-tab.is-active').textContent.trim()") == "Appearance",
+        "Settings opens on Appearance from the sidebar gear button",
+    )
+    check(
+        "Catppuccin Mocha" in c.eval("document.querySelector('.theme-current').textContent")
+        and c.eval("document.documentElement.dataset.theme") == "catppuccin-mocha",
+        "Settings Appearance shows the typed default theme preference and applies its theme attribute",
+    )
+    c.eval("[...document.querySelectorAll('.settings-dialog .density-btn')].find(b => b.getAttribute('aria-label') === 'Large cards').click(); true")
+    c.wait_for(
+        "document.querySelector('.settings-dialog .density-btn[aria-label=\"Large cards\"]').getAttribute('aria-pressed') === 'true'",
+        4,
+    )
+    c.wait_for(
+        "window.__TAURI_INTERNALS__.invoke('get_settings_cmd').then(s => s.cardDensity === 'large')",
+        6,
+    )
+    check(True, "changing card density in Settings applies and auto-saves to the catalog")
+    c.eval("[...document.querySelectorAll('.settings-tab')].find(b => b.textContent.trim() === 'Folders').click(); true")
+    c.wait_for("document.querySelector('.settings-root') && document.querySelector('.settings-root-remove')", 5)
+    check(
+        c.eval("document.querySelectorAll('.settings-root').length") == 1
+        and "Add folder" in c.eval("document.querySelector('.settings-actions-bar').textContent"),
+        "Settings Folders exposes Add/Rescan and the indexed root list",
+    )
+    c.eval("document.querySelector('.settings-root-remove').click(); true")
+    c.wait_for("document.querySelector('.confirm-dialog') && document.querySelector('.settings-dialog')", 5)
+    c.eval("[...document.querySelectorAll('.confirm-dialog button')].find(b => b.textContent.trim() === 'Cancel').click(); true")
+    c.wait_for("!document.querySelector('.confirm-dialog') && !!document.querySelector('.settings-dialog')", 5)
+    check(True, "removing a folder from Settings reuses the confirmation dialog and keeps Settings open on cancel")
+    c.eval("[...document.querySelectorAll('.settings-tab')].find(b => b.textContent.trim() === 'About').click(); true")
+    c.wait_for("document.querySelector('.about-version') && document.querySelector('.about-paths')", 5)
+    pkg_version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+    check(
+        c.eval("document.querySelector('.about-version').textContent").strip() == f"Version {pkg_version}"
+        and "catalog.sqlite" in c.eval("document.querySelector('.about-paths').textContent"),
+        "About shows the app version and catalog/cache paths",
+    )
+    press_window(c, "Escape")
+    c.wait_for("!document.querySelector('.settings-dialog')", 5)
+    c.eval("window.dispatchEvent(new KeyboardEvent('keydown', {key: ',', code: 'Comma', ctrlKey: true, bubbles: true, cancelable: true})); true")
+    c.wait_for(
+        "document.querySelector('.settings-dialog') && document.querySelector('.settings-dialog .density-btn[aria-label=\"Large cards\"]').getAttribute('aria-pressed') === 'true'",
+        5,
+    )
+    check(True, "Ctrl+, reopens Settings with the auto-saved density selection")
+    c.eval("document.querySelector('.settings-dialog .density-btn[aria-label=\"Medium cards\"]').click(); true")
+    c.wait_for(
+        "window.__TAURI_INTERNALS__.invoke('get_settings_cmd').then(s => s.cardDensity === 'medium')",
+        6,
+    )
+    press_window(c, "Escape")
+    c.wait_for(
+        "!document.querySelector('.settings-dialog') && document.querySelector('.topbar .density-btn.is-active')?.textContent === 'M'",
+        5,
+    )
+    check(True, "Escape closes Settings and the restored density is reflected in the gallery toolbar")
+
+    # 12. Final gallery screenshot with expanded sidebar.
     c.wait_for("document.querySelectorAll('.card-image img').length === 21", 8)
     c.wait_for(
         "[...document.querySelectorAll('.card-image img')].every(i => i.complete && i.naturalWidth > 0)",
